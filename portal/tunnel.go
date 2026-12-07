@@ -22,14 +22,15 @@ import (
 const handshakeTimeout = 30 * time.Second
 
 type tunnelRuntime struct {
-	iface   string
-	socket  string
-	cmd     *exec.Cmd
-	done    chan error
-	mu      sync.Mutex
-	applyMu sync.Mutex
-	routes  *routeState
-	config  *tunnelConfig
+	iface                string
+	socket               string
+	cmd                  *exec.Cmd
+	done                 chan error
+	mu                   sync.Mutex
+	applyMu              sync.Mutex
+	routes               *routeState
+	config               *tunnelConfig
+	preserveDefaultRoute bool
 }
 
 type peerStats struct {
@@ -46,6 +47,10 @@ type routePlan struct {
 	endpoints6  []net.IP
 	defaultIPv4 bool
 	defaultIPv6 bool
+}
+
+func (plan routePlan) defaultsThroughTunnel(routerMode bool) (bool, bool) {
+	return plan.defaultIPv4 && !routerMode, plan.defaultIPv6 && !routerMode
 }
 
 type routeInfo struct {
@@ -240,6 +245,35 @@ func (runtime *tunnelRuntime) Clear() error {
 	return runtime.clearAppliedConfig()
 }
 
+func (runtime *tunnelRuntime) SetRouterMode(enabled bool) error {
+	runtime.applyMu.Lock()
+	defer runtime.applyMu.Unlock()
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+
+	if runtime.preserveDefaultRoute == enabled {
+		return nil
+	}
+	if runtime.config == nil {
+		runtime.preserveDefaultRoute = enabled
+		return nil
+	}
+	plan, err := buildRoutePlan(runtime.config)
+	if err != nil {
+		return err
+	}
+	previous := runtime.preserveDefaultRoute
+	runtime.preserveDefaultRoute = enabled
+	if err := runtime.configureRoutes(plan); err != nil {
+		runtime.preserveDefaultRoute = previous
+		if restoreErr := runtime.configureRoutes(plan); restoreErr != nil {
+			return fmt.Errorf("%v; restore previous routing mode: %w", err, restoreErr)
+		}
+		return err
+	}
+	return nil
+}
+
 func (runtime *tunnelRuntime) clearAppliedConfig() error {
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
@@ -268,6 +302,7 @@ func (runtime *tunnelRuntime) clearAppliedConfigLocked() error {
 	if len(failures) > 0 {
 		return fmt.Errorf("%s", strings.Join(failures, "; "))
 	}
+	runtime.preserveDefaultRoute = false
 	return nil
 }
 
@@ -469,7 +504,12 @@ func (runtime *tunnelRuntime) configureRoutes(plan routePlan) error {
 		runtime.routes = nil
 		return err
 	}
-	if plan.defaultIPv4 {
+	localNetworks4, localNetworks6, err := physicalInterfaceNetworks(runtime.iface)
+	if err != nil {
+		return fail(fmt.Errorf("read physical interface networks: %w", err))
+	}
+	defaultIPv4, defaultIPv6 := plan.defaultsThroughTunnel(runtime.preserveDefaultRoute)
+	if defaultIPv4 {
 		original, err := getRoute("default")
 		if err != nil {
 			return fail(fmt.Errorf("read original default route: %w", err))
@@ -479,7 +519,7 @@ func (runtime *tunnelRuntime) configureRoutes(plan routePlan) error {
 		}
 		state.originalDefault = original
 	}
-	if plan.defaultIPv6 {
+	if defaultIPv6 {
 		original, err := getIPv6Route(net.IPv6zero)
 		if err != nil {
 			return fail(fmt.Errorf("read original IPv6 default route: %w", err))
@@ -502,22 +542,28 @@ func (runtime *tunnelRuntime) configureRoutes(plan routePlan) error {
 		}
 	}
 	for _, network := range plan.networks4 {
+		if !shouldInstallTunnelNetwork(network, localNetworks4) {
+			continue
+		}
 		if err := state.addAllowedNetwork(network); err != nil {
 			return fail(err)
 		}
 	}
 	for _, network := range plan.networks6 {
+		if !shouldInstallTunnelNetwork(network, localNetworks6) {
+			continue
+		}
 		if err := state.addIPv6AllowedNetwork(network); err != nil {
 			return fail(err)
 		}
 	}
-	if plan.defaultIPv4 {
+	if defaultIPv4 {
 		if err := runCommand("route", "-n", "change", "default", "-interface", runtime.iface); err != nil {
 			return fail(fmt.Errorf("route IPv4 default through WireGuard: %w", err))
 		}
 		state.defaultChanged = true
 	}
-	if plan.defaultIPv6 {
+	if defaultIPv6 {
 		network := &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
 		if state.originalIPv6Default == nil {
 			if err := setIPv6Route(syscall.RTM_ADD, network, runtime.iface, nil); err != nil {
@@ -532,6 +578,61 @@ func (runtime *tunnelRuntime) configureRoutes(plan routePlan) error {
 		}
 	}
 	return nil
+}
+
+func physicalInterfaceNetworks(tunnelInterface string) ([]*net.IPNet, []*net.IPNet, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, nil, err
+	}
+	var networks4, networks6 []*net.IPNet
+	for _, iface := range interfaces {
+		if iface.Name == tunnelInterface || iface.Flags&net.FlagUp == 0 ||
+			iface.Flags&net.FlagLoopback != 0 || strings.HasPrefix(iface.Name, "utun") {
+			continue
+		}
+		addresses, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, address := range addresses {
+			ipNet, ok := address.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			if ip := ipNet.IP.To4(); ip != nil {
+				_, bits := ipNet.Mask.Size()
+				if bits == 32 {
+					networks4 = append(networks4, &net.IPNet{
+						IP: ip.Mask(ipNet.Mask), Mask: append(net.IPMask(nil), ipNet.Mask...),
+					})
+				}
+				continue
+			}
+			ip := ipNet.IP.To16()
+			_, bits := ipNet.Mask.Size()
+			if ip != nil && bits == 128 {
+				networks6 = append(networks6, &net.IPNet{
+					IP: ip.Mask(ipNet.Mask), Mask: append(net.IPMask(nil), ipNet.Mask...),
+				})
+			}
+		}
+	}
+	return networks4, networks6, nil
+}
+
+func shouldInstallTunnelNetwork(network *net.IPNet, localNetworks []*net.IPNet) bool {
+	prefix, bits := network.Mask.Size()
+	for _, local := range localNetworks {
+		localPrefix, localBits := local.Mask.Size()
+		if bits != localBits || localPrefix > prefix {
+			continue
+		}
+		if local.Contains(network.IP) {
+			return false
+		}
+	}
+	return true
 }
 
 func (state *routeState) addEndpointBypass(endpoint net.IP) error {

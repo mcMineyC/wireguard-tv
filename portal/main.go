@@ -67,6 +67,17 @@ func main() {
 			log.Printf("disable router mode during shutdown: %v", err)
 		}
 	}()
+	dhcp := newDHCPMode(
+		"/var/mobile/Library/Preferences/WireGuardTV/dhcp-interface",
+		"/usr/sbin/dnsmasq",
+		"/var/run/wg-config-portal.dnsmasq.conf",
+		"/var/run/wg-config-portal.dnsmasq.leases",
+	)
+	defer func() {
+		if err := dhcp.SetEnabled(false); err != nil {
+			log.Printf("stop DHCP server during shutdown: %v", err)
+		}
+	}()
 	var cached *tunnelConfig
 	var cachedSize int
 	if !*noTunnel {
@@ -80,6 +91,9 @@ func main() {
 			log.Printf("resume cached config failed: %v", err)
 		}
 	}
+	if tunnel != nil {
+		router.setRoutes = tunnel.SetRouterMode
+	}
 
 	var apply func(*tunnelConfig) error
 	var stats func() ([]peerStats, error)
@@ -89,10 +103,13 @@ func main() {
 		stats = tunnel.PeerStats
 		clear = tunnel.Clear
 	}
-	handler, err := newPortalHandlerWithRouter(token, *output, *webDir, apply, stats, clear, router)
+	handler, err := newPortalHandlerWithNetwork(token, *output, *webDir, apply, stats, clear, router, dhcp)
 	if err != nil {
 		log.Printf("prepare portal: %v", err)
 		return
+	}
+	if cached != nil && tunnel != nil {
+		handler.setState(portalState{Configured: true, Status: "connecting"})
 	}
 	pairingHandler, err := newPairingHandler(pairingURL, handler)
 	if err != nil {

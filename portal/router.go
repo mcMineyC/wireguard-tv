@@ -19,6 +19,7 @@ type routerMode struct {
 	original      string
 	getForwarding func() (string, error)
 	setForwarding func(string) error
+	setRoutes     func(bool) error
 }
 
 func newRouterMode(statePath string) *routerMode {
@@ -87,15 +88,37 @@ func (router *routerMode) SetEnabled(enabled bool) error {
 		if router.enabled {
 			return nil
 		}
+		if router.setRoutes != nil {
+			if err := router.setRoutes(true); err != nil {
+				return fmt.Errorf("preserve Wi-Fi default route: %w", err)
+			}
+		}
 		original, err := router.getForwarding()
 		if err != nil {
+			if router.setRoutes != nil {
+				if routeErr := router.setRoutes(false); routeErr != nil {
+					return fmt.Errorf("%v; restore tunnel routes: %w", err, routeErr)
+				}
+			}
 			return err
 		}
 		if err := writeRouterJournal(router.statePath, original); err != nil {
+			if router.setRoutes != nil {
+				if routeErr := router.setRoutes(false); routeErr != nil {
+					return fmt.Errorf("save router-mode recovery state: %v; restore tunnel routes: %w", err, routeErr)
+				}
+			}
 			return fmt.Errorf("save router-mode recovery state: %w", err)
 		}
 		if err := router.setForwarding("1"); err != nil {
 			removeErr := os.Remove(router.statePath)
+			var routeErr error
+			if router.setRoutes != nil {
+				routeErr = router.setRoutes(false)
+			}
+			if routeErr != nil {
+				return fmt.Errorf("%v; restore tunnel routes: %w", err, routeErr)
+			}
 			if removeErr != nil && !os.IsNotExist(removeErr) {
 				return fmt.Errorf("%v; remove recovery state: %w", err, removeErr)
 			}
@@ -119,6 +142,11 @@ func (router *routerMode) SetEnabled(enabled bool) error {
 	}
 	if err := router.setForwarding(original); err != nil {
 		return fmt.Errorf("restore IPv4 forwarding: %w", err)
+	}
+	if router.setRoutes != nil {
+		if err := router.setRoutes(false); err != nil {
+			return fmt.Errorf("restore tunnel routes: %w", err)
+		}
 	}
 	if err := os.Remove(router.statePath); err != nil && !os.IsNotExist(err) {
 		router.enabled = false

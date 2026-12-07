@@ -5,6 +5,7 @@ import (
 	"errors"
 	"image/png"
 	"io/ioutil"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -369,6 +370,84 @@ func TestRouterModeRequiresVerifiedConnectionAndUsesLocalAPI(t *testing.T) {
 	}
 }
 
+type testDHCPController struct {
+	enabled   bool
+	iface     string
+	lastError string
+	calls     []bool
+}
+
+func (dhcp *testDHCPController) Enabled() bool     { return dhcp.enabled }
+func (dhcp *testDHCPController) Interface() string { return dhcp.iface }
+func (dhcp *testDHCPController) Error() string     { return dhcp.lastError }
+func (dhcp *testDHCPController) SetEnabled(enabled bool) error {
+	dhcp.calls = append(dhcp.calls, enabled)
+	dhcp.enabled = enabled
+	return nil
+}
+
+func TestDHCPServerRequiresRouterAndStopsWhenRouterDisabled(t *testing.T) {
+	dir, err := ioutil.TempDir("", "wg-dhcp-api-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	value := "0"
+	router := &routerMode{
+		statePath: filepath.Join(dir, "router.state"),
+		getForwarding: func() (string, error) {
+			return value, nil
+		},
+		setForwarding: func(next string) error {
+			value = next
+			return nil
+		},
+	}
+	dhcp := &testDHCPController{iface: "en1"}
+	portal, err := newPortalHandlerWithNetwork("test-token", "", "web", nil, nil, nil, router, dhcp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.setState(portalState{Configured: true, Status: "connected"})
+	handler, err := newPairingHandler("http://192.0.2.1:8765/#token=test-token", portal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dhcpRequest := func(enabled bool) *httptest.ResponseRecorder {
+		body := `{"enabled":false}`
+		if enabled {
+			body = `{"enabled":true}`
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/dhcp", bytes.NewBufferString(body)))
+		return response
+	}
+	if response := dhcpRequest(true); response.Code != http.StatusConflict || dhcp.enabled {
+		t.Fatalf("DHCP enabled without router mode: status=%d, enabled=%v", response.Code, dhcp.enabled)
+	}
+	if err := router.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if response := dhcpRequest(true); response.Code != http.StatusOK || !dhcp.enabled {
+		t.Fatalf("DHCP enable response=%d %s, enabled=%v", response.Code, response.Body.String(), dhcp.enabled)
+	}
+	status := httptest.NewRecorder()
+	handler.ServeHTTP(status, httptest.NewRequest(http.MethodGet, "/state", nil))
+	if !bytes.Contains(status.Body.Bytes(), []byte(`"dhcp_enabled":true`)) ||
+		!bytes.Contains(status.Body.Bytes(), []byte(`"dhcp_interface":"en1"`)) {
+		t.Fatalf("DHCP state missing from status: %s", status.Body.String())
+	}
+	routerRequest := httptest.NewRecorder()
+	handler.ServeHTTP(routerRequest, httptest.NewRequest(http.MethodPost, "/router", bytes.NewBufferString(`{"enabled":false}`)))
+	if routerRequest.Code != http.StatusOK || router.Enabled() || dhcp.enabled {
+		t.Fatalf("router disable response=%d %s, router=%v, DHCP=%v",
+			routerRequest.Code, routerRequest.Body.String(), router.Enabled(), dhcp.enabled)
+	}
+	if len(dhcp.calls) != 2 || dhcp.calls[1] {
+		t.Fatalf("DHCP calls = %v, want enable then disable", dhcp.calls)
+	}
+}
+
 func TestLocalStatusReportsWireGuardPeerCounters(t *testing.T) {
 	portal, err := newPortalHandlerWithApply("test-token", "", "web", nil,
 		func() ([]peerStats, error) {
@@ -477,5 +556,137 @@ func TestStopTunnelPreservesSavedConfig(t *testing.T) {
 	portal.stateMu.RUnlock()
 	if !state.Configured || state.Status != "stopped" {
 		t.Fatalf("state = %+v, want saved config and stopped tunnel", state)
+	}
+}
+
+func TestStartTunnelAppliesSavedConfiguration(t *testing.T) {
+	dir, err := ioutil.TempDir("", "wg-portal-start-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	output := filepath.Join(dir, "wireguard.conf")
+	key := "ERERERERERERERERERERERERERERERERERERERERERE="
+	config := []byte("[Interface]\nPrivateKey=" + key + "\n[Peer]\nPublicKey=" + key +
+		"\nAllowedIPs=10.20.30.0/24\n")
+	if err := saveConfig(output, config); err != nil {
+		t.Fatal(err)
+	}
+	applied := make(chan bool, 1)
+	portal, err := newPortalHandlerWithApply("test-token", output, "web",
+		func(cfg *tunnelConfig) error {
+			applied <- cfg.allows([]byte{10, 20, 30, 1})
+			return nil
+		}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.setState(portalState{Configured: true, Status: "stopped"})
+	handler, err := newPairingHandler("http://192.0.2.1:8765/#token=test-token", portal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/tunnel/start", nil))
+	if response.Code != http.StatusAccepted ||
+		!bytes.Contains(response.Body.Bytes(), []byte(`"status":"connecting"`)) {
+		t.Fatalf("start response = %d %s", response.Code, response.Body.String())
+	}
+	select {
+	case allowed := <-applied:
+		if !allowed {
+			t.Fatal("saved config was not applied to tunnel")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("saved config apply did not start")
+	}
+	waitForPortalStatus(t, portal, "connected")
+	if got, err := ioutil.ReadFile(output); err != nil || !bytes.Equal(got, config) {
+		t.Fatalf("start changed saved config: err=%v contents=%q", err, got)
+	}
+}
+
+func TestRestartTunnelReappliesConfigAndRestoresRouterMode(t *testing.T) {
+	dir, err := ioutil.TempDir("", "wg-portal-restart-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	output := filepath.Join(dir, "wireguard.conf")
+	key := "ERERERERERERERERERERERERERERERERERERERERERE="
+	config := []byte("[Interface]\nPrivateKey=" + key + "\n[Peer]\nPublicKey=" + key +
+		"\nAllowedIPs=192.168.40.0/24\n")
+	if err := saveConfig(output, config); err != nil {
+		t.Fatal(err)
+	}
+	value := "0"
+	router := &routerMode{
+		statePath: filepath.Join(dir, "router.state"),
+		getForwarding: func() (string, error) {
+			return value, nil
+		},
+		setForwarding: func(next string) error {
+			value = next
+			return nil
+		},
+	}
+	if err := router.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	cleared := false
+	applied := make(chan bool, 1)
+	portal, err := newPortalHandlerWithRouter("test-token", output, "web",
+		func(cfg *tunnelConfig) error {
+			applied <- cfg.allows(net.IPv4(192, 168, 40, 1).To4())
+			return nil
+		}, nil, func() error {
+			cleared = true
+			return nil
+		}, router)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.setState(portalState{Configured: true, Status: "connected"})
+	handler, err := newPairingHandler("http://192.0.2.1:8765/#token=test-token", portal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/tunnel/restart", nil))
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("restart status = %d: %s", response.Code, response.Body.String())
+	}
+	select {
+	case allowed := <-applied:
+		if !allowed {
+			t.Fatal("restart did not apply configured AllowedIPs")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("restart did not reapply configuration")
+	}
+	waitForPortalStatus(t, portal, "connected")
+	if !cleared || value != "1" || !router.Enabled() {
+		t.Fatalf("restart state: cleared=%v forwarding=%s router=%v", cleared, value, router.Enabled())
+	}
+	if got, err := ioutil.ReadFile(output); err != nil || !bytes.Equal(got, config) {
+		t.Fatalf("restart changed saved config: err=%v contents=%q", err, got)
+	}
+}
+
+func TestStartTunnelRequiresSavedConfiguration(t *testing.T) {
+	portal, err := newPortalHandlerWithApply("test-token", "", "web",
+		func(*tunnelConfig) error { return nil }, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.setState(portalState{Configured: true, Status: "stopped"})
+	handler, err := newPairingHandler("http://192.0.2.1:8765/#token=test-token", portal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/tunnel/start", nil))
+	if response.Code != http.StatusConflict {
+		t.Fatalf("start without cached config status = %d, want conflict", response.Code)
 	}
 }

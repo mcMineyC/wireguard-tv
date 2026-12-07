@@ -62,6 +62,8 @@ WG_STUB(BRBaseAppliance)
 
 enum {
     WGRemoteMenu = 1,
+    WGRemoteUp = 3,
+    WGRemoteDown = 4,
     WGRemoteSelect = 5,
     WGRemoteLeft = 6,
     WGRemoteRight = 7

@@ -25,6 +25,7 @@ type portalHandler struct {
 	stats      func() ([]peerStats, error)
 	clear      func() error
 	router     *routerMode
+	dhcp       dhcpController
 	opMu       sync.Mutex
 	busy       bool
 	stateMu    sync.RWMutex
@@ -42,6 +43,9 @@ type portalStatus struct {
 	portalState
 	Peers         []peerStats `json:"peers"`
 	RouterEnabled bool        `json:"router_enabled"`
+	DHCPEnabled   bool        `json:"dhcp_enabled"`
+	DHCPInterface string      `json:"dhcp_interface"`
+	DHCPError     string      `json:"dhcp_error,omitempty"`
 }
 
 func newPortalHandler(token, outputPath, webDir string) (http.Handler, error) {
@@ -53,6 +57,10 @@ func newPortalHandlerWithApply(token, outputPath, webDir string, apply func(*tun
 }
 
 func newPortalHandlerWithRouter(token, outputPath, webDir string, apply func(*tunnelConfig) error, stats func() ([]peerStats, error), clear func() error, router *routerMode) (*portalHandler, error) {
+	return newPortalHandlerWithNetwork(token, outputPath, webDir, apply, stats, clear, router, nil)
+}
+
+func newPortalHandlerWithNetwork(token, outputPath, webDir string, apply func(*tunnelConfig) error, stats func() ([]peerStats, error), clear func() error, router *routerMode, dhcp dhcpController) (*portalHandler, error) {
 	portal := &portalHandler{
 		token:      token,
 		outputPath: outputPath,
@@ -61,6 +69,7 @@ func newPortalHandlerWithRouter(token, outputPath, webDir string, apply func(*tu
 		stats:      stats,
 		clear:      clear,
 		router:     router,
+		dhcp:       dhcp,
 		state:      portalState{Status: "unconfigured"},
 	}
 	mux := http.NewServeMux()
@@ -83,8 +92,11 @@ func newPairingHandler(pairingURL string, portal *portalHandler) (http.Handler, 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/state", portal.writeStatus)
 	mux.HandleFunc("/config", portal.deleteConfig)
+	mux.HandleFunc("/tunnel/start", portal.startTunnel)
 	mux.HandleFunc("/tunnel/stop", portal.stopTunnel)
+	mux.HandleFunc("/tunnel/restart", portal.restartTunnel)
 	mux.HandleFunc("/router", portal.setRouterMode)
+	mux.HandleFunc("/dhcp", portal.setDHCPMode)
 	mux.HandleFunc("/pairing.png", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -167,6 +179,12 @@ func (p *portalHandler) beginApply() bool {
 func (p *portalHandler) applyUploadedConfig(cfg *tunnelConfig, raw []byte) {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
+	if p.dhcp != nil {
+		if err := p.dhcp.SetEnabled(false); err != nil {
+			p.failUploadedConfig(fmt.Errorf("disable DHCP server before applying config: %w", err))
+			return
+		}
+	}
 	if p.router != nil {
 		if err := p.router.SetEnabled(false); err != nil {
 			p.failUploadedConfig(fmt.Errorf("disable router mode before applying config: %w", err))
@@ -197,6 +215,11 @@ func (p *portalHandler) applyUploadedConfig(cfg *tunnelConfig, raw []byte) {
 
 func (p *portalHandler) failUploadedConfig(err error) {
 	failure := err.Error()
+	if p.dhcp != nil {
+		if dhcpErr := p.dhcp.SetEnabled(false); dhcpErr != nil {
+			failure += "; disable DHCP server: " + dhcpErr.Error()
+		}
+	}
 	if p.router != nil {
 		if routerErr := p.router.SetEnabled(false); routerErr != nil {
 			failure += "; disable router mode: " + routerErr.Error()
@@ -244,6 +267,11 @@ func (p *portalHandler) writeStatus(w http.ResponseWriter, r *http.Request) {
 	if p.router != nil {
 		result.RouterEnabled = p.router.Enabled()
 	}
+	if p.dhcp != nil {
+		result.DHCPEnabled = p.dhcp.Enabled()
+		result.DHCPInterface = p.dhcp.Interface()
+		result.DHCPError = p.dhcp.Error()
+	}
 	if p.stats != nil {
 		peers, err := p.stats()
 		if err != nil {
@@ -279,6 +307,12 @@ func (p *portalHandler) deleteConfig(w http.ResponseWriter, r *http.Request) {
 		p.busy = false
 		p.stateMu.Unlock()
 	}()
+	if p.dhcp != nil {
+		if err := p.dhcp.SetEnabled(false); err != nil {
+			http.Error(w, "could not disable DHCP server: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
 	if p.router != nil {
 		if err := p.router.SetEnabled(false); err != nil {
 			http.Error(w, "could not disable router mode: "+err.Error(), http.StatusInternalServerError)
@@ -299,6 +333,51 @@ func (p *portalHandler) deleteConfig(w http.ResponseWriter, r *http.Request) {
 	p.setState(portalState{Status: "unconfigured"})
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (p *portalHandler) startTunnel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if p.apply == nil {
+		http.Error(w, "tunnel control unavailable", http.StatusNotImplemented)
+		return
+	}
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	p.stateMu.Lock()
+	if p.busy || p.state.Status != "stopped" {
+		p.stateMu.Unlock()
+		http.Error(w, "no stopped tunnel with saved configuration to start", http.StatusConflict)
+		return
+	}
+	p.busy = true
+	p.stateMu.Unlock()
+	defer func() {
+		p.stateMu.Lock()
+		p.busy = false
+		p.stateMu.Unlock()
+	}()
+	cfg, size, err := loadCachedConfig(p.outputPath)
+	if err != nil {
+		p.setState(portalState{Status: "failed", Error: err.Error()})
+		http.Error(w, "could not load saved configuration: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if cfg == nil {
+		p.setState(portalState{Status: "unconfigured"})
+		http.Error(w, "no saved configuration to start", http.StatusConflict)
+		return
+	}
+	p.setState(portalState{Configured: true, Status: "connecting"})
+	go p.resumeCachedConfig(cfg, size)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(struct {
+		Status string `json:"status"`
+	}{Status: "connecting"})
 }
 
 func (p *portalHandler) stopTunnel(w http.ResponseWriter, r *http.Request) {
@@ -330,6 +409,12 @@ func (p *portalHandler) stopTunnel(w http.ResponseWriter, r *http.Request) {
 		p.busy = false
 		p.stateMu.Unlock()
 	}()
+	if p.dhcp != nil {
+		if err := p.dhcp.SetEnabled(false); err != nil {
+			http.Error(w, "could not disable DHCP server: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
 	if p.router != nil {
 		if err := p.router.SetEnabled(false); err != nil {
 			http.Error(w, "could not disable router mode: "+err.Error(), http.StatusInternalServerError)
@@ -343,6 +428,61 @@ func (p *portalHandler) stopTunnel(w http.ResponseWriter, r *http.Request) {
 	p.setState(portalState{Configured: true, Status: "stopped"})
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (p *portalHandler) restartTunnel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if p.apply == nil || p.clear == nil {
+		http.Error(w, "tunnel control unavailable", http.StatusNotImplemented)
+		return
+	}
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	p.stateMu.Lock()
+	if p.busy || p.state.Status != "connected" {
+		p.stateMu.Unlock()
+		http.Error(w, "no connected tunnel to restart", http.StatusConflict)
+		return
+	}
+	p.busy = true
+	p.stateMu.Unlock()
+	defer func() {
+		p.stateMu.Lock()
+		p.busy = false
+		p.stateMu.Unlock()
+	}()
+	cfg, size, err := loadCachedConfig(p.outputPath)
+	if err != nil {
+		http.Error(w, "could not load saved configuration: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if cfg == nil {
+		http.Error(w, "no saved configuration to restart", http.StatusConflict)
+		return
+	}
+	restoreRouter := p.router != nil && p.router.Enabled()
+	if p.router != nil {
+		if err := p.router.SetEnabled(false); err != nil {
+			http.Error(w, "could not disable router mode before restart: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	if err := p.clear(); err != nil {
+		p.setState(portalState{Configured: true, Status: "failed", Error: err.Error()})
+		http.Error(w, "could not reset WireGuard routes: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	p.setState(portalState{Configured: true, Status: "connecting"})
+	go p.resumeCachedConfigWithOptions(cfg, size, restoreRouter, false)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(struct {
+		Status string `json:"status"`
+	}{Status: "connecting"})
 }
 
 func (p *portalHandler) setRouterMode(w http.ResponseWriter, r *http.Request) {
@@ -383,6 +523,12 @@ func (p *portalHandler) setRouterMode(w http.ResponseWriter, r *http.Request) {
 		p.busy = false
 		p.stateMu.Unlock()
 	}()
+	if !*request.Enabled && p.dhcp != nil {
+		if err := p.dhcp.SetEnabled(false); err != nil {
+			http.Error(w, "could not disable DHCP server: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
 	if err := p.router.SetEnabled(*request.Enabled); err != nil {
 		http.Error(w, "could not change router mode: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -394,6 +540,55 @@ func (p *portalHandler) setRouterMode(w http.ResponseWriter, r *http.Request) {
 	}{Enabled: p.router.Enabled()})
 }
 
+func (p *portalHandler) setDHCPMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if p.dhcp == nil {
+		http.Error(w, "DHCP server control unavailable", http.StatusNotImplemented)
+		return
+	}
+	var request struct {
+		Enabled *bool `json:"enabled"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+	defer r.Body.Close()
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Enabled == nil {
+		http.Error(w, "request must contain an enabled boolean", http.StatusBadRequest)
+		return
+	}
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	p.stateMu.Lock()
+	if p.busy || p.state.Status == "connecting" {
+		p.stateMu.Unlock()
+		http.Error(w, "configuration is still connecting", http.StatusConflict)
+		return
+	}
+	if *request.Enabled && (p.state.Status != "connected" || p.router == nil || !p.router.Enabled()) {
+		p.stateMu.Unlock()
+		http.Error(w, "DHCP server requires a verified connection and router mode", http.StatusConflict)
+		return
+	}
+	p.busy = true
+	p.stateMu.Unlock()
+	defer func() {
+		p.stateMu.Lock()
+		p.busy = false
+		p.stateMu.Unlock()
+	}()
+	if err := p.dhcp.SetEnabled(*request.Enabled); err != nil {
+		http.Error(w, "could not change DHCP server: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(struct {
+		Enabled bool `json:"dhcp_enabled"`
+	}{Enabled: p.dhcp.Enabled()})
+}
+
 func (p *portalHandler) discardCachedConfig() error {
 	if err := os.Remove(p.outputPath); err != nil && !os.IsNotExist(err) {
 		return err
@@ -402,9 +597,19 @@ func (p *portalHandler) discardCachedConfig() error {
 }
 
 func (p *portalHandler) resumeCachedConfig(cfg *tunnelConfig, size int) {
+	p.resumeCachedConfigWithOptions(cfg, size, false, true)
+}
+
+func (p *portalHandler) resumeCachedConfigWithOptions(cfg *tunnelConfig, size int, restoreRouter, disableDHCP bool) {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 	p.setState(portalState{Configured: true, Status: "connecting"})
+	if disableDHCP && p.dhcp != nil {
+		if err := p.dhcp.SetEnabled(false); err != nil {
+			p.setState(portalState{Status: "failed", Error: "disable DHCP server before resuming config: " + err.Error()})
+			return
+		}
+	}
 	if err := p.apply(cfg); err != nil {
 		failure := err.Error()
 		if p.router != nil {
@@ -423,6 +628,12 @@ func (p *portalHandler) resumeCachedConfig(cfg *tunnelConfig, size int) {
 		p.setState(portalState{Status: "failed", Error: failure})
 		log.Printf("resume cached config (%d bytes) failed: %v", size, err)
 		return
+	}
+	if restoreRouter && p.router != nil {
+		if err := p.router.SetEnabled(true); err != nil {
+			p.failUploadedConfig(fmt.Errorf("restore router mode after WireGuard restart: %w", err))
+			return
+		}
 	}
 	p.setState(portalState{Configured: true, Status: "connected"})
 	log.Printf("resumed cached config (%d bytes); WireGuard handshake verified", size)

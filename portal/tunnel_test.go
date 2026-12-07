@@ -66,6 +66,49 @@ func TestBuildRoutePlanFollowsIPv6AllowedIPs(t *testing.T) {
 	}
 }
 
+func TestRouterModePreservesConnectedLANRoutes(t *testing.T) {
+	local := mustParseNetwork(t, "192.168.10.0/24")
+	tests := []struct {
+		prefix string
+		want   bool
+	}{
+		{prefix: "192.168.10.0/24", want: false},
+		{prefix: "192.168.10.0/25", want: false},
+		{prefix: "192.168.0.0/16", want: true},
+		{prefix: "192.168.11.0/24", want: true},
+	}
+	for _, test := range tests {
+		t.Run(test.prefix, func(t *testing.T) {
+			network := mustParseNetwork(t, test.prefix)
+			if got := shouldInstallTunnelNetwork(network, []*net.IPNet{local}); got != test.want {
+				t.Fatalf("shouldInstallTunnelNetwork(%s) = %v, want %v",
+					test.prefix, got, test.want)
+			}
+		})
+	}
+}
+
+func TestRouterModeDoesNotRouteDefaultTrafficThroughTunnel(t *testing.T) {
+	plan := routePlan{defaultIPv4: true, defaultIPv6: true}
+	ipv4, ipv6 := plan.defaultsThroughTunnel(false)
+	if !ipv4 || !ipv6 {
+		t.Fatalf("normal tunnel defaults = IPv4 %v, IPv6 %v; want both routed", ipv4, ipv6)
+	}
+	ipv4, ipv6 = plan.defaultsThroughTunnel(true)
+	if ipv4 || ipv6 {
+		t.Fatalf("router-mode tunnel defaults = IPv4 %v, IPv6 %v; want neither routed", ipv4, ipv6)
+	}
+}
+
+func mustParseNetwork(t *testing.T, prefix string) *net.IPNet {
+	t.Helper()
+	_, network, err := net.ParseCIDR(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return network
+}
+
 func TestSetUAPI(t *testing.T) {
 	dir, err := ioutil.TempDir("", "wg-uapi-test-")
 	if err != nil {

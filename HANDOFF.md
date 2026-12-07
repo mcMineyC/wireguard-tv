@@ -29,10 +29,10 @@ No device credentials, tokens, or IP addresses belong in this handoff or `env.sh
 
 - `portal/` contains a standalone Go 1.14-compatible upload service and phone-friendly page. The page uploads config file bytes raw to `POST /api/config`; QR codes containing config text are decoded client-side with bundled `jsQR`.
 - Server generates random pairing token and PNG QR URL at startup. Token stays in URL fragment until page JavaScript moves it to an Authorization header. Config is parsed in memory; upload returns immediately while WireGuard UAPI applies it and verifies a handshake. The page confirms upload to the server, then polls token-protected status. Only a verified config is stored atomically with mode `0600`; failed apply/resume clears the tunnel and deletes the cached config.
-- Device mode starts `wireguard-go` on `utun0`; applies `Address`/`MTU` and peer settings, derives network and default routes from peer `AllowedIPs`, and pins WireGuard endpoint routes to the physical interface. It verifies a successful UAPI peer handshake within 30 seconds using a temporary 1-second WireGuard keepalive, then restores each configured interval. No ping is used. Managed routes are restored when the tunnel stops or config changes. IPv4 masks are passed to `ifconfig` in hexadecimal because iOS 9.3 rejects dotted `/32` masks as `ffffffff: bad value`; `0xffffffff` was verified on-device. `DNS` is accepted but ignored; command hooks are rejected.
+- Device mode starts `wireguard-go` on `utun0`; applies `Address`/`MTU` and peer settings, derives routes from peer `AllowedIPs`, and pins WireGuard endpoint routes to the physical interface. Router mode preserves Wi-Fi's default route and installs only explicit non-default `AllowedIPs` prefixes through `utun0`; local Wi-Fi/Ethernet networks stay directly connected. A default `AllowedIPs` entry is not forwarded through the TV in router mode. It verifies a successful UAPI peer handshake within 30 seconds using a temporary 1-second WireGuard keepalive, then restores each configured interval. No ping is used. Managed routes are restored when the tunnel stops or config changes. IPv4 masks are passed to `ifconfig` in hexadecimal because iOS 9.3 rejects dotted `/32` masks as `ffffffff: bad value`; `0xffffffff` was verified on-device. `DNS` is accepted but ignored; command hooks are rejected.
 - The raw uploaded config is cached at `/var/mobile/Library/Preferences/WireGuardTV/wireguard.conf` (mode `0600`) and reapplied on portal startup. It is parsed in memory and never logged or printed.
 - ARMv7 binary is installed at `/usr/local/bin/wg-config-portal`; static page and local QR decoder are at `/usr/local/share/wg-config-portal`. Start with `/usr/local/bin/wg-config-portal -listen :8765`; `install-portal.sh` redeploys binary/assets and signs binary on device.
-- Earlier portal/app and fixed-command setuid root launcher are installed. That installed app predates router mode, red styling, and home-screen icon changes. App previously opened to “Waiting for config…”. Previous cached config was removed; verified absent without reading contents. No routes through `utun0` were present at that deployment. Portal exit via interrupt, SIGTERM, SIGHUP, or SIGQUIT runs deferred route/tunnel cleanup; SIGKILL and power loss cannot run cleanup. UAPI exposes per-peer byte counters, not packet counts. Go race tests, portal JavaScript syntax check, ARMv7 portal build, and Apple TV app build passed before the current router changes.
+- Earlier portal/app and fixed-command setuid root launcher are installed. That installed app predates router mode, DHCP control, red styling, and home-screen icon changes. App previously opened to “Waiting for config…”. Previous cached config was removed; verified absent without reading contents. No routes through `utun0` were present at that deployment. Portal exit via interrupt, SIGTERM, SIGHUP, or SIGQUIT runs deferred route/tunnel cleanup; SIGKILL and power loss cannot run cleanup. UAPI exposes per-peer byte counters, not packet counts.
 - A prior portal deployment attempted startup resume, moved the default route to the tunnel, then made SSH from this Mac's separate subnet unreachable before startup logs, route state, or refreshed QR could be captured. This deployment used the main address after alternate-address SSH timeout; app launch and portal startup verified.
 - [x] SSH access restored, latest portal/app installed, old cached config removed, and WireGuard Setup opened to pairing portal.
 - [ ] After a real config upload, verify successful handshake, UAPI byte counters, tunnel stop preserving config, delete-config behavior, and route cleanup with active tunnel.
@@ -45,10 +45,103 @@ No device credentials, tokens, or IP addresses belong in this handoff or `env.sh
   loopback API enables IPv4 forwarding only after a verified handshake. Stop,
   delete, replacement config, handshake failure, and portal shutdown disable
   it. `/var/run/wg-config-portal.router-state` journals the previous sysctl
-  value so startup can recover after an unclean exit.
+  value so startup can recover after an unclean exit. Router mode changes the
+  tunnel routes before enabling forwarding, preserving the Apple TV's Wi-Fi
+  default route and routing only explicit, non-default `AllowedIPs` prefixes
+  through `utun0`. Connected Wi-Fi/Ethernet networks remain local.
 - Forwarding is not NAT or a bridge. Devices need static routes through the
-  Apple TV's LAN address; the far-side WireGuard peer must accept and return
-  traffic for the devices' LAN subnet. Validate on a controlled network.
+  Apple TV's LAN address for specific subnets listed in WireGuard
+  `AllowedIPs`; the far-side peer must accept and return traffic for the
+  devices' LAN subnet. Do not configure the Apple TV as a client default
+  gateway. The DHCP server intentionally omits the router option, so ordinary
+  Internet traffic does not fall back through the Apple TV.
+- The information page has a **Restart connection** action; it resets managed
+  WireGuard routes and reapplies the saved config without restarting the
+  portal. Router mode and its DHCP service are restored after a verified
+  handshake.
+- The information page's DHCP server switch is visible only while router mode
+  is enabled. It is off by default and starts `/usr/sbin/dnsmasq` only on the
+  manually selected interface in
+  `/var/mobile/Library/Preferences/WireGuardTV/dhcp-interface`. The selected
+  interface must already have static address `10.77.0.1/24`; the server leases
+  `10.77.0.100`–`10.77.0.199`, but does not offer a default gateway or DNS.
+  Configure static client routes for only the desired `AllowedIPs` prefixes
+  via `10.77.0.1`. Stop, delete, config replacement/failure, router-off, and
+  graceful portal shutdown stop the server. `dnsmasq` is not bundled or
+  installed by the package.
+- Current DHCP/router/start/restart-tunnel changes pass `cd portal && go test -race ./...`,
+  `./build-portal-armv7.sh`, `make -C atv-app`, and
+  `./stage-package.sh 1.0.0` on the development Mac. They are not yet installed
+  or network-tested on the Apple TV; verify real Ethernet DHCP leases,
+  simultaneous Wi-Fi/Ethernet operation, and routed WireGuard traffic before
+  relying on the setup.
+- A stopped tunnel retains its verified config. The information page's **Start
+  tunnel** action reapplies it and waits for a new handshake; `/tunnel/start`
+  returns `202` while connecting. Portal startup now sets status to `connecting`
+  before opening its status listener when a valid cached config is found. The
+  app begins on a neutral “Checking saved configuration…” screen, fetches state
+  before requesting a pairing QR, and shows sign-in only when config is absent
+  or a failed attempt returns to setup.
+- The Apple TV's Wi-Fi DHCP client remains managed by iOS. The switch controls
+  DHCP service on a wired client-side interface; it does not switch the ATV's
+  Wi-Fi client into server mode, bridge Wi-Fi and Ethernet, or provide NAT.
+  Verify this Apple TV can keep Wi-Fi and Ethernet active simultaneously
+  before relying on this topology.
+
+### Manual Wi-Fi-upstream / Ethernet-client setup
+
+This configures routed Wi-Fi-to-Ethernet service, not a transparent bridge.
+Keep DHCP server mode off until the Ethernet segment is isolated and ready.
+
+1. Connect the Apple TV to the upstream Wi-Fi network normally. iOS obtains its
+   upstream address and gateway using its built-in DHCP client; no portal
+   setting is needed for that side.
+2. Connect Ethernet to an isolated switch or directly to the intended client.
+   Identify interfaces on the Apple TV with `ifconfig -l` and inspect likely
+   `en*` devices using `ifconfig enX`. Confirm which interface is Ethernet and
+   link-up; interface names vary by device/setup. Never select `utun0` or the
+   Wi-Fi interface.
+3. Assign the dedicated Ethernet address (replace `enX` with the confirmed
+   wired interface):
+
+   ```sh
+   ifconfig enX inet 10.77.0.1 netmask 255.255.255.0 up
+   ```
+
+   This runtime setting may not survive reboot. Ensure `10.77.0.0/24` does not
+   overlap the upstream LAN or any WireGuard-routed network.
+4. Install `dnsmasq` separately using the package source available on the
+   jailbroken Apple TV. The app expects the executable at
+   `/usr/sbin/dnsmasq`; verify it exists and is executable.
+5. Tell the portal which interface to serve by writing only its interface name
+   to the configuration file:
+
+   ```sh
+   mkdir -p /var/mobile/Library/Preferences/WireGuardTV
+   printf '%s\n' enX > /var/mobile/Library/Preferences/WireGuardTV/dhcp-interface
+   chmod 600 /var/mobile/Library/Preferences/WireGuardTV/dhcp-interface
+   ```
+
+6. Establish and verify the WireGuard handshake in the app. Enable **Router
+   mode**, then enable **DHCP server**. DHCP remains off otherwise. Do not
+   enable this on a LAN that already has another DHCP server; dnsmasq serves
+   only the explicitly selected interface and range.
+7. Clients on Ethernet receive `10.77.0.100`–`10.77.0.199` without a default
+   gateway. On each client, add a static route only for a specific VPN network
+   listed in the tunnel's peer `AllowedIPs`, using `10.77.0.1` as next hop.
+   Example Linux route: `ip route add 192.168.40.0/24 via 10.77.0.1`. The Apple
+   TV routes that prefix through WireGuard and keeps its own default route on
+   Wi-Fi. Configure the remote peer's return route/`AllowedIPs` to include
+   `10.77.0.0/24`. Do not add a default route via the Apple TV; other
+   destinations must not be sent through it.
+8. Disable **DHCP server** before disconnecting/reassigning the wired
+   interface. Turning off router mode, stopping/deleting the tunnel, replacing
+   config, or gracefully stopping the portal also stops dnsmasq.
+
+If Wi-Fi and Ethernet cannot remain active together on this Apple TV, this
+topology cannot provide Wi-Fi uplink. Do not describe it as a bridge or assume
+that turning on DHCP creates one.
+
 - The appliance home-screen label is “WireGuard TV”; its red-background icon
   uses only the official WireGuard snake mark, with localized bundle-name
   strings included in the `.frappliance`. App UI uses a red theme.
@@ -66,3 +159,8 @@ No device credentials, tokens, or IP addresses belong in this handoff or `env.sh
 - Build outputs are regenerated by `./build-armv7.sh`,
   `./build-portal-armv7.sh`, and `make -C atv-app`. `./stage-package.sh VERSION`
   assembles the install tree; package it with `dpkg-deb` on Linux.
+- `./build-install-app.sh root@APPLE_TV_HOST` builds WireGuard-Go, portal, and
+  app, then installs/signs all three over SSH. Set `GO_ROOT` to a Go 1.14.15
+  installation if it is not at `./go-1.14.15`. The `.deb` declares `dnsmasq`
+  and `ldid` dependencies; the first supports the optional DHCP server, and
+  the second signs installed binaries.

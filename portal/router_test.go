@@ -45,6 +45,50 @@ func TestRouterModeRestoresPreviousForwardingState(t *testing.T) {
 	}
 }
 
+func TestRouterModeChangesRoutesAroundForwarding(t *testing.T) {
+	dir, err := ioutil.TempDir("", "wg-router-routes-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	value := "0"
+	var calls []string
+	router := &routerMode{
+		statePath: filepath.Join(dir, "router.state"),
+		getForwarding: func() (string, error) {
+			calls = append(calls, "read")
+			return value, nil
+		},
+		setForwarding: func(next string) error {
+			calls = append(calls, "forward:"+next)
+			value = next
+			return nil
+		},
+		setRoutes: func(enabled bool) error {
+			calls = append(calls, "routes:"+map[bool]string{true: "router", false: "normal"}[enabled])
+			return nil
+		},
+	}
+	if err := router.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.SetEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"routes:router", "read", "forward:1",
+		"forward:0", "routes:normal",
+	}
+	if len(calls) != len(want) {
+		t.Fatalf("router calls = %v, want %v", calls, want)
+	}
+	for i := range want {
+		if calls[i] != want[i] {
+			t.Fatalf("router calls = %v, want %v", calls, want)
+		}
+	}
+}
+
 func TestRouterModeRecoversAfterUncleanExit(t *testing.T) {
 	dir, err := ioutil.TempDir("", "wg-router-recovery-")
 	if err != nil {

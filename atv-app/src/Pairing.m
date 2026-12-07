@@ -85,9 +85,17 @@ __attribute__((constructor)) static void WGInitializeBackRowClasses(void) {
     UILabel *_remoteHintLabel;
     UILabel *_statsLabel;
     UIButton *_stopButton;
+    UIButton *_restartButton;
+    UIButton *_startButton;
     UIButton *_deleteButton;
     UIButton *_routerButton;
+    UIButton *_dhcpButton;
+    UIView *_messageOverlay;
+    UILabel *_messageTitle;
+    UILabel *_messageBody;
     NSString *_portalState;
+    NSString *_dhcpInterface;
+    NSString *_dhcpError;
     NSURLSessionDataTask *_request;
     NSURLSessionDataTask *_statusRequest;
     NSTimer *_pollTimer;
@@ -95,18 +103,28 @@ __attribute__((constructor)) static void WGInitializeBackRowClasses(void) {
     BOOL _informationPage;
     BOOL _failurePresented;
     BOOL _portalLaunchAttempted;
+    BOOL _initialStatusLoaded;
     BOOL _routerModeEnabled;
+    BOOL _dhcpModeEnabled;
+    BOOL _messageVisible;
     NSUInteger _selectedInfoAction;
 }
 - (void)refreshPairingQR;
 - (void)refreshStatus;
 - (void)startPortalIfNeeded;
+- (void)startTunnel;
 - (void)stopTunnel;
+- (void)restartTunnel;
 - (void)toggleRouterMode;
+- (void)toggleDHCPMode;
 - (void)deleteConfiguration;
 - (void)updateInformationActionSelection;
 - (void)showInformationPageWithPeers:(NSArray *)peers statsError:(NSString *)statsError;
+- (void)showCheckingPage;
+- (void)showConnectingPage;
 - (void)showPortalPage;
+- (void)showMessageWithTitle:(NSString *)title message:(NSString *)message;
+- (void)dismissMessage;
 @end
 
 static CGSize WGScreenSize(void) {
@@ -203,7 +221,7 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
         [_root addSubview:_statusLabel];
 
         _remoteHintLabel = WGLabel(18 * scale, NO, [UIColor colorWithWhite:0.62 alpha:1]);
-        _remoteHintLabel.text = @"Press Select (or Left/Right) to refresh or retry.";
+        _remoteHintLabel.text = @"Press an arrow or Select to refresh or retry.";
         _remoteHintLabel.frame = CGRectMake(112 * scale, 640 * scale, size.width - 224 * scale, 30 * scale);
         [_root addSubview:_remoteHintLabel];
 
@@ -213,7 +231,7 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
         [_root addSubview:_statsLabel];
 
         _stopButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        _stopButton.frame = CGRectMake(114 * scale, 470 * scale, 300 * scale, 62 * scale);
+        _stopButton.frame = CGRectMake(114 * scale, 455 * scale, 300 * scale, 58 * scale);
         _stopButton.layer.cornerRadius = 8 * scale;
         [_stopButton setTitle:@"Stop tunnel" forState:UIControlStateNormal];
         _stopButton.titleLabel.font = WGFont(22 * scale, YES);
@@ -221,6 +239,24 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
               forControlEvents:UIControlEventTouchUpInside];
         _stopButton.hidden = YES;
         [_root addSubview:_stopButton];
+        _restartButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        _restartButton.frame = CGRectMake(450 * scale, 455 * scale, 300 * scale, 58 * scale);
+        _restartButton.layer.cornerRadius = 8 * scale;
+        [_restartButton setTitle:@"Restart connection" forState:UIControlStateNormal];
+        _restartButton.titleLabel.font = WGFont(22 * scale, YES);
+        [_restartButton addTarget:self action:@selector(restartTunnel)
+                 forControlEvents:UIControlEventTouchUpInside];
+        _restartButton.hidden = YES;
+        [_root addSubview:_restartButton];
+        _startButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        _startButton.frame = _stopButton.frame;
+        _startButton.layer.cornerRadius = 8 * scale;
+        [_startButton setTitle:@"Start tunnel" forState:UIControlStateNormal];
+        _startButton.titleLabel.font = WGFont(22 * scale, YES);
+        [_startButton addTarget:self action:@selector(startTunnel)
+               forControlEvents:UIControlEventTouchUpInside];
+        _startButton.hidden = YES;
+        [_root addSubview:_startButton];
 
         _deleteButton = [UIButton buttonWithType:UIButtonTypeCustom];
         _deleteButton.frame = CGRectMake(450 * scale, 470 * scale, 300 * scale, 62 * scale);
@@ -232,13 +268,54 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
         _deleteButton.hidden = YES;
         [_root addSubview:_deleteButton];
         _routerButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        _routerButton.frame = CGRectMake(114 * scale, 545 * scale, 636 * scale, 58 * scale);
+        _routerButton.frame = CGRectMake(450 * scale, 520 * scale, 300 * scale, 58 * scale);
         _routerButton.layer.cornerRadius = 8 * scale;
         _routerButton.titleLabel.font = WGFont(20 * scale, YES);
         [_routerButton addTarget:self action:@selector(toggleRouterMode)
                 forControlEvents:UIControlEventTouchUpInside];
         _routerButton.hidden = YES;
         [_root addSubview:_routerButton];
+        _deleteButton.frame = CGRectMake(114 * scale, 520 * scale, 300 * scale, 58 * scale);
+        _dhcpButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        _dhcpButton.frame = CGRectMake(114 * scale, 585 * scale, 636 * scale, 50 * scale);
+        _dhcpButton.layer.cornerRadius = 8 * scale;
+        _dhcpButton.titleLabel.font = WGFont(19 * scale, YES);
+        [_dhcpButton addTarget:self action:@selector(toggleDHCPMode)
+              forControlEvents:UIControlEventTouchUpInside];
+        _dhcpButton.hidden = YES;
+        [_root addSubview:_dhcpButton];
+        _remoteHintLabel.frame = CGRectMake(112 * scale, 645 * scale, size.width - 224 * scale, 28 * scale);
+
+        _messageOverlay = [[UIView alloc] initWithFrame:_root.bounds];
+        _messageOverlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.78];
+        _messageOverlay.hidden = YES;
+        UIView *messageCard = [[UIView alloc] initWithFrame:CGRectMake(
+            150 * scale, 190 * scale, size.width - 300 * scale, 340 * scale)];
+        messageCard.backgroundColor = [UIColor colorWithRed:0.20 green:0.035 blue:0.055 alpha:1];
+        messageCard.layer.cornerRadius = 14 * scale;
+        [_messageOverlay addSubview:messageCard];
+        _messageTitle = WGLabel(28 * scale, YES, [UIColor whiteColor]);
+        _messageTitle.frame = CGRectMake(32 * scale, 24 * scale,
+            messageCard.bounds.size.width - 64 * scale, 44 * scale);
+        _messageTitle.textAlignment = NSTextAlignmentCenter;
+        [messageCard addSubview:_messageTitle];
+        _messageBody = WGLabel(21 * scale, NO, [UIColor colorWithWhite:0.92 alpha:1]);
+        _messageBody.frame = CGRectMake(38 * scale, 82 * scale,
+            messageCard.bounds.size.width - 76 * scale, 165 * scale);
+        _messageBody.textAlignment = NSTextAlignmentCenter;
+        [messageCard addSubview:_messageBody];
+        UIButton *messageOK = [UIButton buttonWithType:UIButtonTypeCustom];
+        messageOK.frame = CGRectMake(250 * scale, 270 * scale,
+            messageCard.bounds.size.width - 500 * scale, 52 * scale);
+        messageOK.layer.cornerRadius = 8 * scale;
+        messageOK.backgroundColor = [UIColor colorWithRed:0.91 green:0.22 blue:0.27 alpha:1];
+        [messageOK setTitle:@"OK" forState:UIControlStateNormal];
+        messageOK.titleLabel.font = WGFont(22 * scale, YES);
+        [messageOK addTarget:self action:@selector(dismissMessage)
+            forControlEvents:UIControlEventTouchUpInside];
+        [messageCard addSubview:messageOK];
+        [_root addSubview:_messageOverlay];
+        [self showCheckingPage];
         [self updateInformationActionSelection];
     }
     return self;
@@ -267,13 +344,11 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
 
 - (void)wasPushed {
     [super wasPushed];
-    if (!_informationPage) [self refreshPairingQR];
     [self startStatusPolling];
 }
 
 - (void)wasExhumed {
     [super wasExhumed];
-    if (!_informationPage) [self refreshPairingQR];
     [self startStatusPolling];
 }
 
@@ -308,23 +383,37 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
         [stack popController];
         return YES;
     }
+    if (_messageVisible && [event value] == 1) {
+        if (action == WGRemoteSelect) [self dismissMessage];
+        return YES;
+    }
     if ([event value] == 1 && _informationPage && action == WGRemoteSelect) {
-        if (_selectedInfoAction == 0) [self stopTunnel];
-        else if (_selectedInfoAction == 1) [self deleteConfiguration];
-        else [self toggleRouterMode];
+        if ([_portalState isEqualToString:@"stopped"]) {
+            if (_selectedInfoAction == 0) [self startTunnel];
+            else [self deleteConfiguration];
+        } else if (_selectedInfoAction == 0) [self stopTunnel];
+        else if (_selectedInfoAction == 1) [self restartTunnel];
+        else if (_selectedInfoAction == 2) [self deleteConfiguration];
+        else if (_selectedInfoAction == 3) [self toggleRouterMode];
+        else [self toggleDHCPMode];
         return YES;
     }
     if ([event value] == 1 && _informationPage &&
-        (action == WGRemoteLeft || action == WGRemoteRight)) {
-        if ([_portalState isEqualToString:@"stopped"])
-            _selectedInfoAction = 1;
+        (action == WGRemoteLeft || action == WGRemoteRight ||
+         action == WGRemoteUp || action == WGRemoteDown)) {
+        NSUInteger actionCount = [_portalState isEqualToString:@"stopped"] ? 2 :
+            (_routerModeEnabled ? 5 : 4);
+        if (action == WGRemoteLeft || action == WGRemoteUp)
+            _selectedInfoAction = (_selectedInfoAction + actionCount - 1) % actionCount;
         else
-            _selectedInfoAction = (_selectedInfoAction + 1) % 3;
+            _selectedInfoAction = (_selectedInfoAction + 1) % actionCount;
         [self updateInformationActionSelection];
         return YES;
     }
+    if ([event value] == 1 && !_initialStatusLoaded) return YES;
     if ([event value] == 1 && !_informationPage &&
-        (action == WGRemoteSelect || action == WGRemoteLeft || action == WGRemoteRight)) {
+        (action == WGRemoteSelect || action == WGRemoteLeft || action == WGRemoteRight ||
+         action == WGRemoteUp || action == WGRemoteDown)) {
         [self refreshPairingQR];
         return YES;
     }
@@ -357,12 +446,15 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
                     [strongSelf startPortalIfNeeded];
                     return;
                 }
+                strongSelf->_initialStatusLoaded = YES;
                 strongSelf->_portalState = [result objectForKey:@"status"];
                 strongSelf->_routerModeEnabled = [[result objectForKey:@"router_enabled"] boolValue];
+                strongSelf->_dhcpModeEnabled = [[result objectForKey:@"dhcp_enabled"] boolValue];
+                strongSelf->_dhcpInterface = [result objectForKey:@"dhcp_interface"];
+                strongSelf->_dhcpError = [result objectForKey:@"dhcp_error"];
+                if (!strongSelf->_routerModeEnabled && strongSelf->_selectedInfoAction == 4)
+                    strongSelf->_selectedInfoAction = 3;
                 strongSelf->_portalLaunchAttempted = NO;
-                if (!strongSelf->_informationPage &&
-                    !strongSelf->_qrImage.image && !strongSelf->_request)
-                    [strongSelf refreshPairingQR];
                 NSString *state = [result objectForKey:@"status"];
                 if ([state isEqualToString:@"connected"]) {
                     [strongSelf showInformationPageWithPeers:[result objectForKey:@"peers"]
@@ -375,16 +467,23 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
                     if (![message isKindOfClass:[NSString class]] || message.length == 0)
                         message = @"WireGuard did not complete a handshake within 30 seconds.";
                     strongSelf->_statusLabel.text = message;
+                    if (!strongSelf->_qrImage.image && !strongSelf->_request)
+                        [strongSelf refreshPairingQR];
                     if (!strongSelf->_failurePresented) {
                         strongSelf->_failurePresented = YES;
-                        [[[UIAlertView alloc] initWithTitle:@"Connection failed"
-                            message:message delegate:nil cancelButtonTitle:@"OK"
-                            otherButtonTitles:nil] show];
+                        [strongSelf showMessageWithTitle:@"Connection failed" message:message];
                     }
+                } else if ([state isEqualToString:@"connecting"] ||
+                           [state isEqualToString:@"saved"]) {
+                    strongSelf->_failurePresented = NO;
+                    [strongSelf showConnectingPage];
+                    strongSelf->_statusLabel.text = [strongSelf portalStatusText];
                 } else {
                     strongSelf->_failurePresented = NO;
                     [strongSelf showPortalPage];
                     strongSelf->_statusLabel.text = [strongSelf portalStatusText];
+                    if (!strongSelf->_qrImage.image && !strongSelf->_request)
+                        [strongSelf refreshPairingQR];
                 }
             });
         }];
@@ -401,8 +500,7 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
     if (error != 0) {
         NSLog(@"[WireGuardPairing] Could not start portal: %s", strerror(error));
         NSString *message = [NSString stringWithFormat:@"Could not start portal: %s", strerror(error)];
-        [[[UIAlertView alloc] initWithTitle:@"Portal unavailable" message:message
-            delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil] show];
+        [self showMessageWithTitle:@"Portal unavailable" message:message];
     }
 }
 
@@ -418,21 +516,26 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
     _statusLabel.hidden = YES;
     _statsLabel.hidden = NO;
     _remoteHintLabel.hidden = NO;
-    _remoteHintLabel.text = @"Left/Right: choose action. Select: activate.";
+    _remoteHintLabel.text = @"Arrows: choose action. Select: activate.";
     _stopButton.hidden = [_portalState isEqualToString:@"stopped"];
+    _restartButton.hidden = [_portalState isEqualToString:@"stopped"];
+    _startButton.hidden = ![_portalState isEqualToString:@"stopped"];
     _deleteButton.hidden = NO;
     _routerButton.hidden = [_portalState isEqualToString:@"stopped"];
+    _dhcpButton.hidden = [_portalState isEqualToString:@"stopped"] || !_routerModeEnabled;
     if ([_portalState isEqualToString:@"stopped"]) {
         _subtitleLabel.text = @"Saved configuration; tunnel stopped";
         _statsLabel.text = @"Tunnel stopped.\nConfiguration remains saved.";
-        _remoteHintLabel.text = @"Select: delete saved configuration. Menu: leave.";
-        _selectedInfoAction = 1;
+        _remoteHintLabel.text = @"Arrows: choose action. Select: activate. Menu: leave.";
+        _selectedInfoAction = 0;
         [self updateInformationActionSelection];
         return;
     }
     [self updateInformationActionSelection];
     if ([statsError isKindOfClass:[NSString class]] && statsError.length > 0) {
         _statsLabel.text = [@"Peer statistics unavailable: " stringByAppendingString:statsError];
+        if (_dhcpError.length > 0)
+            _statsLabel.text = [_statsLabel.text stringByAppendingFormat:@"\nDHCP server: %@", _dhcpError];
         return;
     }
     unsigned long long received = 0;
@@ -453,6 +556,48 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
     _statsLabel.text = [NSString stringWithFormat:
         @"Peers: %lu\nTotal down: %@\nTotal up: %@%@",
         (unsigned long)count, WGFormatBytes(received), WGFormatBytes(sent), details];
+    if (_dhcpError.length > 0)
+        _statsLabel.text = [_statsLabel.text stringByAppendingFormat:@"\nDHCP server: %@", _dhcpError];
+}
+
+- (void)showCheckingPage {
+    _informationPage = NO;
+    _titleLabel.text = @"WireGuard TV";
+    _subtitleLabel.text = @"Checking saved configuration…";
+    _qrImage.hidden = YES;
+    _qrPlaceholder.hidden = YES;
+    _instructionsLabel.hidden = YES;
+    _hintLabel.hidden = YES;
+    _statusLabel.hidden = NO;
+    _statusLabel.text = @"Checking saved configuration…";
+    _statsLabel.hidden = YES;
+    _remoteHintLabel.hidden = YES;
+    _stopButton.hidden = YES;
+    _restartButton.hidden = YES;
+    _startButton.hidden = YES;
+    _deleteButton.hidden = YES;
+    _routerButton.hidden = YES;
+    _dhcpButton.hidden = YES;
+}
+
+- (void)showConnectingPage {
+    _informationPage = NO;
+    _titleLabel.text = @"Starting WireGuard";
+    _subtitleLabel.text = @"Saved configuration found";
+    _qrImage.hidden = YES;
+    _qrPlaceholder.hidden = YES;
+    _instructionsLabel.hidden = YES;
+    _hintLabel.hidden = YES;
+    _statusLabel.hidden = NO;
+    _statusLabel.text = @"Waiting for verified WireGuard handshake…";
+    _statsLabel.hidden = YES;
+    _remoteHintLabel.hidden = YES;
+    _stopButton.hidden = YES;
+    _restartButton.hidden = YES;
+    _startButton.hidden = YES;
+    _deleteButton.hidden = YES;
+    _routerButton.hidden = YES;
+    _dhcpButton.hidden = YES;
 }
 
 - (void)showPortalPage {
@@ -466,10 +611,13 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
     _statusLabel.hidden = NO;
     _statsLabel.hidden = YES;
     _remoteHintLabel.hidden = NO;
-    _remoteHintLabel.text = @"Press Select (or Left/Right) to refresh or retry.";
+    _remoteHintLabel.text = @"Press an arrow or Select to refresh or retry.";
     _stopButton.hidden = YES;
+    _restartButton.hidden = YES;
+    _startButton.hidden = YES;
     _deleteButton.hidden = YES;
     _routerButton.hidden = YES;
+    _dhcpButton.hidden = YES;
 }
 
 - (void)updateInformationActionSelection {
@@ -479,16 +627,32 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
     UIColor *selectedRouter = [UIColor colorWithRed:0.78 green:0.13 blue:0.20 alpha:1];
     UIColor *darkText = [UIColor colorWithRed:0.12 green:0.025 blue:0.04 alpha:1];
     NSString *routerTitle = _routerModeEnabled ? @"Router mode: On" : @"Router mode: Off";
+    NSString *dhcpTitle = _dhcpModeEnabled ? @"DHCP server: On" : @"DHCP server: Off";
+    BOOL stopped = [_portalState isEqualToString:@"stopped"];
+    NSUInteger deleteAction = stopped ? 1 : 2;
+    if (_dhcpError.length > 0) dhcpTitle = @"DHCP server: Error";
+    if (!_dhcpModeEnabled && _dhcpInterface.length > 0 && _dhcpError.length == 0)
+        dhcpTitle = [NSString stringWithFormat:@"DHCP server: Off (%@)", _dhcpInterface];
     [_routerButton setTitle:routerTitle forState:UIControlStateNormal];
+    [_dhcpButton setTitle:dhcpTitle forState:UIControlStateNormal];
     _stopButton.backgroundColor = _selectedInfoAction == 0 ? selectedStop : normal;
-    _deleteButton.backgroundColor = _selectedInfoAction == 1 ? selectedDelete : normal;
-    _routerButton.backgroundColor = _selectedInfoAction == 2 ? selectedRouter : normal;
+    _startButton.backgroundColor = _selectedInfoAction == 0 ? selectedStop : normal;
+    _restartButton.backgroundColor = _selectedInfoAction == 1 ? selectedStop : normal;
+    _deleteButton.backgroundColor = _selectedInfoAction == deleteAction ? selectedDelete : normal;
+    _routerButton.backgroundColor = _selectedInfoAction == 3 ? selectedRouter : normal;
+    _dhcpButton.backgroundColor = _selectedInfoAction == 4 ? selectedRouter : normal;
     [_stopButton setTitleColor:_selectedInfoAction == 0 ? darkText : [UIColor whiteColor]
                       forState:UIControlStateNormal];
-    [_deleteButton setTitleColor:_selectedInfoAction == 1 ? darkText : [UIColor whiteColor]
+    [_startButton setTitleColor:_selectedInfoAction == 0 ? darkText : [UIColor whiteColor]
+                       forState:UIControlStateNormal];
+    [_restartButton setTitleColor:_selectedInfoAction == 1 ? darkText : [UIColor whiteColor]
+                         forState:UIControlStateNormal];
+    [_deleteButton setTitleColor:_selectedInfoAction == deleteAction ? darkText : [UIColor whiteColor]
                         forState:UIControlStateNormal];
-    [_routerButton setTitleColor:_selectedInfoAction == 2 ? darkText : [UIColor whiteColor]
+    [_routerButton setTitleColor:_selectedInfoAction == 3 ? darkText : [UIColor whiteColor]
                         forState:UIControlStateNormal];
+    [_dhcpButton setTitleColor:_selectedInfoAction == 4 ? darkText : [UIColor whiteColor]
+                       forState:UIControlStateNormal];
 }
 
 - (NSString *)portalStatusText {
@@ -515,9 +679,8 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
                 if (!strongSelf) return;
                 strongSelf->_statusRequest = nil;
                 if (error || [(NSHTTPURLResponse *)response statusCode] != 204) {
-                    [[[UIAlertView alloc] initWithTitle:@"Could not delete configuration"
-                        message:@"The saved configuration could not be removed. Try again."
-                        delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil] show];
+                    [strongSelf showMessageWithTitle:@"Could not delete configuration"
+                        message:@"The saved configuration could not be removed. Try again."];
                     return;
                 }
                 strongSelf->_failurePresented = NO;
@@ -562,14 +725,130 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
                     }
                     if (message.length == 0)
                         message = @"Router mode could not be changed. Try again.";
-                    [[[UIAlertView alloc] initWithTitle:@"Router mode unavailable"
-                        message:message delegate:nil cancelButtonTitle:@"OK"
-                        otherButtonTitles:nil] show];
+                    [strongSelf showMessageWithTitle:@"Router mode unavailable" message:message];
                     return;
                 }
                 strongSelf->_routerModeEnabled =
                     [[result objectForKey:@"router_enabled"] boolValue];
+                if (!strongSelf->_routerModeEnabled) {
+                    strongSelf->_dhcpModeEnabled = NO;
+                    strongSelf->_dhcpError = nil;
+                    if (strongSelf->_selectedInfoAction == 4)
+                        strongSelf->_selectedInfoAction = 3;
+                }
                 [strongSelf updateInformationActionSelection];
+            });
+        }];
+    [_statusRequest resume];
+}
+
+- (void)toggleDHCPMode {
+    if (!_informationPage || _statusRequest || !_routerModeEnabled ||
+        [_portalState isEqualToString:@"stopped"]) return;
+    NSURL *url = [NSURL URLWithString:@"http://127.0.0.1:8766/dhcp"];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:10.0];
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:
+        @{@"enabled": @(!_dhcpModeEnabled)} options:0 error:nil];
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    __weak WGPairController *weakSelf = self;
+    _statusRequest = [[NSURLSession sharedSession] dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSDictionary *result = nil;
+            if (!error && [(NSHTTPURLResponse *)response statusCode] == 200)
+                result = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                WGPairController *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf->_statusRequest = nil;
+                if (error || ![result isKindOfClass:[NSDictionary class]] ||
+                    ![result objectForKey:@"dhcp_enabled"]) {
+                    NSString *message = error.localizedDescription;
+                    if ([data length] > 0) {
+                        NSString *serverMessage = [[NSString alloc] initWithData:data
+                            encoding:NSUTF8StringEncoding];
+                        if (serverMessage.length > 0)
+                            message = [serverMessage stringByTrimmingCharactersInSet:
+                                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    }
+                    if (message.length == 0)
+                        message = @"Check Ethernet interface setup and dnsmasq installation.";
+                    [strongSelf showMessageWithTitle:@"DHCP server unavailable" message:message];
+                    return;
+                }
+                strongSelf->_dhcpModeEnabled =
+                    [[result objectForKey:@"dhcp_enabled"] boolValue];
+                strongSelf->_dhcpError = nil;
+                [strongSelf updateInformationActionSelection];
+            });
+        }];
+    [_statusRequest resume];
+}
+
+- (void)startTunnel {
+    if (!_informationPage || _statusRequest || ![_portalState isEqualToString:@"stopped"]) return;
+    NSURL *url = [NSURL URLWithString:@"http://127.0.0.1:8766/tunnel/start"];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:10.0];
+    request.HTTPMethod = @"POST";
+    __weak WGPairController *weakSelf = self;
+    _statusRequest = [[NSURLSession sharedSession] dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                WGPairController *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf->_statusRequest = nil;
+                if (error || [(NSHTTPURLResponse *)response statusCode] != 202) {
+                    NSString *message = error.localizedDescription;
+                    if ([data length] > 0) {
+                        NSString *serverMessage = [[NSString alloc] initWithData:data
+                            encoding:NSUTF8StringEncoding];
+                        if (serverMessage.length > 0)
+                            message = [serverMessage stringByTrimmingCharactersInSet:
+                                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    }
+                    if (message.length == 0)
+                        message = @"The saved tunnel could not be started. Try again.";
+                    [strongSelf showMessageWithTitle:@"Could not start tunnel" message:message];
+                    return;
+                }
+                strongSelf->_portalState = @"connecting";
+                [strongSelf showConnectingPage];
+            });
+        }];
+    [_statusRequest resume];
+}
+
+- (void)restartTunnel {
+    if (!_informationPage || _statusRequest || [_portalState isEqualToString:@"stopped"]) return;
+    NSURL *url = [NSURL URLWithString:@"http://127.0.0.1:8766/tunnel/restart"];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:10.0];
+    request.HTTPMethod = @"POST";
+    __weak WGPairController *weakSelf = self;
+    _statusRequest = [[NSURLSession sharedSession] dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                WGPairController *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf->_statusRequest = nil;
+                if (error || [(NSHTTPURLResponse *)response statusCode] != 202) {
+                    NSString *message = error.localizedDescription;
+                    if ([data length] > 0) {
+                        NSString *serverMessage = [[NSString alloc] initWithData:data
+                            encoding:NSUTF8StringEncoding];
+                        if (serverMessage.length > 0)
+                            message = [serverMessage stringByTrimmingCharactersInSet:
+                                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    }
+                    if (message.length == 0)
+                        message = @"The WireGuard connection could not be restarted. Try again.";
+                    [strongSelf showMessageWithTitle:@"Could not restart connection" message:message];
+                    return;
+                }
+                strongSelf->_portalState = @"connecting";
+                [strongSelf showConnectingPage];
             });
         }];
     [_statusRequest resume];
@@ -598,9 +877,7 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
                                 [NSCharacterSet whitespaceAndNewlineCharacterSet]];
                     }
                     if (message.length == 0) message = @"The tunnel could not be stopped. Try again.";
-                    [[[UIAlertView alloc] initWithTitle:@"Could not stop tunnel"
-                        message:message delegate:nil cancelButtonTitle:@"OK"
-                        otherButtonTitles:nil] show];
+                    [strongSelf showMessageWithTitle:@"Could not stop tunnel" message:message];
                     return;
                 }
                 strongSelf->_portalState = @"stopped";
@@ -617,7 +894,8 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
     _qrImage.image = nil;
     _qrPlaceholder.hidden = NO;
     _qrPlaceholder.text = @"Loading pairing QR…";
-    _statusLabel.text = @"Contacting the local portal…";
+    if (![_portalState isEqualToString:@"failed"])
+        _statusLabel.text = @"Contacting the local portal…";
 
     NSURL *url = [NSURL URLWithString:@"http://127.0.0.1:8766/pairing.png"];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
@@ -635,15 +913,30 @@ static NSString *WGFormatBytes(unsigned long long bytes) {
                 if (image) {
                     strongSelf->_qrImage.image = image;
                     strongSelf->_qrPlaceholder.hidden = YES;
-                    strongSelf->_statusLabel.text = [strongSelf portalStatusText];
+                    if (![strongSelf->_portalState isEqualToString:@"failed"])
+                        strongSelf->_statusLabel.text = [strongSelf portalStatusText];
                 } else {
                     strongSelf->_qrPlaceholder.text = @"Pairing portal unavailable";
-                    strongSelf->_statusLabel.text =
-                        @"Check that the portal is running, then press Select to retry.";
+                    if (![strongSelf->_portalState isEqualToString:@"failed"])
+                        strongSelf->_statusLabel.text =
+                            @"Check that the portal is running, then press Select to retry.";
                 }
             });
         }];
     [_request resume];
+}
+
+- (void)showMessageWithTitle:(NSString *)title message:(NSString *)message {
+    _messageTitle.text = title;
+    _messageBody.text = message;
+    _messageVisible = YES;
+    _messageOverlay.hidden = NO;
+    [_root bringSubviewToFront:_messageOverlay];
+}
+
+- (void)dismissMessage {
+    _messageVisible = NO;
+    _messageOverlay.hidden = YES;
 }
 
 @end
