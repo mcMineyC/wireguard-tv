@@ -1,0 +1,29 @@
+#!/bin/sh
+set -e
+
+if [ "$1" != "configure" ]; then
+    exit 0
+fi
+
+if [ ! -x /usr/bin/ldid ]; then
+    echo "WireGuard TV requires /usr/bin/ldid to sign Apple TV binaries." >&2
+    exit 1
+fi
+
+APP=/Applications/AppleTV.app/Appliances/WireGuardPairing.frappliance
+chown -R root:wheel "$APP" /usr/local/share/wg-config-portal
+chown root:wheel \
+    /usr/local/bin/wireguard-go \
+    /usr/local/bin/wg-config-portal \
+    /usr/local/bin/wg-config-portal-launcher
+chmod 755 \
+    /usr/local/bin/wireguard-go \
+    /usr/local/bin/wg-config-portal \
+    "$APP/WireGuardPairing"
+chmod 4755 /usr/local/bin/wg-config-portal-launcher
+/usr/bin/ldid -S /usr/local/bin/wireguard-go
+/usr/bin/ldid -S /usr/local/bin/wg-config-portal
+/usr/bin/ldid -S /usr/local/bin/wg-config-portal-launcher
+/usr/bin/ldid -S "$APP/WireGuardPairing"
+
+exit 0

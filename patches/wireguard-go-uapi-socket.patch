@@ -1,0 +1,109 @@
+diff --git a/ipc/uapi_unix.go b/ipc/uapi_unix.go
+index 510ab31..48a5781 100644
+--- a/ipc/uapi_unix.go
++++ b/ipc/uapi_unix.go
+@@ -14,0 +15 @@ import (
++	"strconv"
+@@ -49,2 +50,12 @@ func UAPIOpen(name string) (*os.File, error) {
+-	if err == nil {
+-		return listener.File()
++	if err != nil {
++		// Test socket, if not in use cleanup and try again.
++		if _, err := net.Dial("unix", socketPath); err == nil {
++			return nil, errors.New("unix socket in use")
++		}
++		if err := os.Remove(socketPath); err != nil {
++			return nil, err
++		}
++		listener, err = net.ListenUnix("unix", addr)
++		if err != nil {
++			return nil, err
++		}
+@@ -53,10 +64,14 @@ func UAPIOpen(name string) (*os.File, error) {
+-	// Test socket, if not in use cleanup and try again.
+-	if _, err := net.Dial("unix", socketPath); err == nil {
+-		return nil, errors.New("unix socket in use")
+-	}
+-	if err := os.Remove(socketPath); err != nil {
+-		return nil, err
+-	}
+-	listener, err = net.ListenUnix("unix", addr)
+-	if err != nil {
+-		return nil, err
++	if gidText := os.Getenv("WG_UAPI_SOCKET_GID"); gidText != "" {
++		gid, err := strconv.Atoi(gidText)
++		if err != nil || gid < 0 {
++			listener.Close()
++			return nil, fmt.Errorf("WG_UAPI_SOCKET_GID must be a non-negative integer")
++		}
++		if err := os.Chown(socketPath, -1, gid); err != nil {
++			listener.Close()
++			return nil, fmt.Errorf("set UAPI socket group: %w", err)
++		}
++		if err := os.Chmod(socketPath, 0660); err != nil {
++			listener.Close()
++			return nil, fmt.Errorf("set UAPI socket permissions: %w", err)
++		}
+diff --git a/ipc/uapi_unix_test.go b/ipc/uapi_unix_test.go
+new file mode 100644
+index 0000000..724e85b
+--- /dev/null
++++ b/ipc/uapi_unix_test.go
+@@ -0,0 +1,57 @@
++// +build darwin freebsd linux openbsd
++
++package ipc
++
++import (
++	"io/ioutil"
++	"os"
++	"path/filepath"
++	"strconv"
++	"syscall"
++	"testing"
++)
++
++func TestUAPISocketGroupAccess(t *testing.T) {
++	dir, err := ioutil.TempDir("", "wireguard-uapi-test")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++
++	oldDirectory := socketDirectory
++	socketDirectory = dir
++	defer func() { socketDirectory = oldDirectory }()
++
++	oldGID, hadGID := os.LookupEnv("WG_UAPI_SOCKET_GID")
++	if err := os.Setenv("WG_UAPI_SOCKET_GID", strconv.Itoa(os.Getgid())); err != nil {
++		t.Fatal(err)
++	}
++	defer func() {
++		if hadGID {
++			_ = os.Setenv("WG_UAPI_SOCKET_GID", oldGID)
++		} else {
++			_ = os.Unsetenv("WG_UAPI_SOCKET_GID")
++		}
++	}()
++
++	file, err := UAPIOpen("utun0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++
++	info, err := os.Stat(filepath.Join(dir, "utun0.sock"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got, want := info.Mode().Perm(), os.FileMode(0660); got != want {
++		t.Fatalf("socket mode = %04o, want %04o", got, want)
++	}
++	stat, ok := info.Sys().(*syscall.Stat_t)
++	if !ok {
++		t.Fatal("socket stat does not expose group ID")
++	}
++	if got, want := stat.Gid, uint32(os.Getgid()); got != want {
++		t.Fatalf("socket group = %d, want %d", got, want)
++	}
++}

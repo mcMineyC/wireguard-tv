@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>WireGuard TV setup</title>
+  <style>
+    :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #10131a; color: #eef2ff; }
+    body { max-width: 42rem; margin: 0 auto; padding: 1.5rem; }
+    h1 { margin-bottom: .25rem; }
+    .muted { color: #aab3c5; }
+    .card { background: #1b2130; border: 1px solid #354057; border-radius: 1rem; padding: 1.25rem; margin: 1rem 0; }
+    button, .button { display: inline-block; border: 0; border-radius: .6rem; padding: .8rem 1rem; background: #62d6a5; color: #10131a; font: inherit; font-weight: 700; }
+    input { display: block; width: 100%; margin: .8rem 0 1rem; }
+    #pairing { width: min(100%, 20rem); image-rendering: pixelated; background: white; padding: .5rem; }
+    #status { min-height: 1.5em; overflow-wrap: anywhere; }
+    #scan-preview { max-width: 100%; display: none; }
+    #camera { width: 100%; display: none; }
+    .warning { color: #ffd178; }
+  </style>
+</head>
+<body>
+  <h1>WireGuard TV setup</h1>
+  <p class="muted">Select a WireGuard config file, or scan a QR code. Config is sent as the raw request body.</p>
+  <p class="warning">HTTP is unencrypted. Only use this page on a trusted local network.</p>
+
+  <section class="card">
+    <h2>Upload a config file</h2>
+    <form id="file-form">
+      <input id="config-file" type="file" accept=".conf,.txt,text/plain">
+      <button type="submit">Send config to TV</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Scan a config QR code</h2>
+    <p class="muted">Open camera or choose an image. QR decoding happens in this browser; decoded text is posted directly to the TV.</p>
+    <input id="qr-image" type="file" accept="image/*" capture="environment">
+    <button id="camera-start" type="button">Use live camera</button>
+    <button id="camera-stop" type="button" hidden>Stop camera</button>
+    <video id="camera" playsinline></video>
+    <canvas id="canvas" hidden></canvas>
+    <img id="scan-preview" alt="Selected QR image preview">
+  </section>
+
+  <p id="status" role="status" aria-live="polite"></p>
+  <script src="/vendor/jsQR.js"></script>
+  <script>
+    (() => {
+      const status = document.getElementById("status");
+      const canvas = document.getElementById("canvas");
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      const video = document.getElementById("camera");
+      let cameraStream = null;
+      let uploadInProgress = false;
+      const token = new URLSearchParams(location.hash.slice(1)).get("token");
+      if (token) history.replaceState(null, "", location.pathname);
+      if (!token) status.textContent = "Pairing token missing. Scan the TV pairing QR again before uploading.";
+
+      const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+      async function waitForHandshake() {
+        const deadline = Date.now() + 35000;
+        while (Date.now() < deadline) {
+          await delay(1000);
+          const response = await fetch("/api/state", {
+            headers: { "Authorization": `Bearer ${token}` },
+            cache: "no-store"
+          });
+          const text = await response.text();
+          if (!response.ok) throw new Error(text || `Status check failed (${response.status})`);
+          const state = JSON.parse(text);
+          if (state.status === "connected") {
+            status.textContent = "Config uploaded to server. WireGuard handshake verified.";
+            return;
+          }
+          if (state.status === "failed") {
+            throw new Error(`Config uploaded to server, but handshake failed: ${state.error || "no details available"}`);
+          }
+          status.textContent = "Config uploaded to server. Waiting for handshake…";
+        }
+        throw new Error("Config uploaded to server, but handshake was not verified within 30 seconds.");
+      }
+
+      async function sendConfig(raw) {
+        if (!token) throw new Error("Pairing token missing. Rescan the pairing QR.");
+        if (uploadInProgress) throw new Error("A config upload is already in progress.");
+        uploadInProgress = true;
+        try {
+          const response = await fetch("/api/config", {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${token}`,
+              "Content-Type": "application/octet-stream"
+            },
+            body: raw
+          });
+          const text = await response.text();
+          if (!response.ok) throw new Error(text || `Upload failed (${response.status})`);
+          const result = JSON.parse(text);
+          status.textContent = `Config uploaded to server (${result.bytes} bytes).`;
+          if (result.status === "connecting") {
+            await waitForHandshake();
+          } else {
+            status.textContent = `Config uploaded to server and saved on TV (${result.bytes} bytes).`;
+          }
+        } finally {
+          uploadInProgress = false;
+        }
+      }
+
+      document.getElementById("file-form").addEventListener("submit", async event => {
+        event.preventDefault();
+        const file = document.getElementById("config-file").files[0];
+        if (!file) { status.textContent = "Choose a config file first."; return; }
+        try { await sendConfig(await file.arrayBuffer()); }
+        catch (error) { status.textContent = error.message; }
+      });
+
+      function decodeImage(image) {
+        canvas.width = image.naturalWidth || image.videoWidth;
+        canvas.height = image.naturalHeight || image.videoHeight;
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+        const result = jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: "attemptBoth" });
+        if (result) {
+          stopCamera();
+          sendConfig(result.data).catch(error => { status.textContent = error.message; });
+          return true;
+        }
+        return false;
+      }
+
+      document.getElementById("qr-image").addEventListener("change", event => {
+        const file = event.target.files[0];
+        if (!file) return;
+        const preview = document.getElementById("scan-preview");
+        preview.src = URL.createObjectURL(file);
+        preview.style.display = "block";
+        preview.onload = () => {
+          if (!decodeImage(preview)) status.textContent = "No QR code found in that image.";
+        };
+      });
+
+      async function startCamera() {
+        try {
+          cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+          video.srcObject = cameraStream;
+          video.style.display = "block";
+          document.getElementById("camera-stop").hidden = false;
+          await video.play();
+          const scan = () => {
+            if (!cameraStream) return;
+            if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && decodeImage(video)) {
+              status.textContent = "QR scanned; sending config…";
+              return;
+            }
+            requestAnimationFrame(scan);
+          };
+          requestAnimationFrame(scan);
+        } catch (error) {
+          status.textContent = "Live camera unavailable over HTTP. Use the image picker; on iPhone it can open the camera.";
+        }
+      }
+
+      function stopCamera() {
+        if (cameraStream) cameraStream.getTracks().forEach(track => track.stop());
+        cameraStream = null;
+        video.srcObject = null;
+        video.style.display = "none";
+        document.getElementById("camera-stop").hidden = true;
+      }
+
+      document.getElementById("camera-start").addEventListener("click", startCamera);
+      document.getElementById("camera-stop").addEventListener("click", stopCamera);
+    })();
+  </script>
+</body>
+</html>

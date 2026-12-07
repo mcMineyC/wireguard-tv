@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+SDK="${IOS_SDK:-$ROOT/vendor/iPhoneOS9.3.sdk}"
+
+if [ ! -d "$SDK" ]; then
+    echo "iPhoneOS SDK not found: $SDK" >&2
+    echo "Set IOS_SDK to an iPhoneOS SDK directory." >&2
+    exit 1
+fi
+
+CLANG="$(xcrun --find clang)"
+exec "$CLANG" \
+    -target armv7-apple-ios8.0 \
+    -isysroot "$SDK" \
+    -miphoneos-version-min=8.0 \
+    "$@"

@@ -1,0 +1,65 @@
+name: Build and release Apple TV package
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: [self-hosted, macOS, wireguardtv-sdk]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 1.14.15
+          cache: false
+      - name: Check local Apple toolchain
+        run: |
+          test -d vendor/iPhoneOS9.3.sdk
+          command -v xcrun
+          command -v ldid
+          echo "GO_ROOT=$(go env GOROOT)" >> "$GITHUB_ENV"
+      - name: Test portal
+        run: cd portal && go test -race -ldflags="-linkmode=external" ./...
+      - name: Build Apple TV binaries and appliance
+        run: |
+          ./build-armv7.sh
+          ./build-portal-armv7.sh
+          make -C atv-app
+      - name: Stage Debian package
+        run: ./stage-package.sh "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-root
+          path: dist/package-root
+          if-no-files-found: error
+
+  release:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-root
+          path: dist/package-root
+      - name: Build Debian package
+        id: package
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          package="wireguard-tv_${version}_iphoneos-arm.deb"
+          chmod 755 dist/package-root/DEBIAN/postinst
+          dpkg-deb --build --root-owner-group dist/package-root "$package"
+          echo "path=$package" >> "$GITHUB_OUTPUT"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "${{ steps.package.outputs.path }}" \
+            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

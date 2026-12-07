@@ -1,0 +1,8 @@
+Package: com.mcMineyC.wireguard-tv
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: iphoneos-arm
+Maintainer: WireGuard TV contributors <noreply@github.com>
+Description: WireGuard client and pairing portal for Apple TV 3
+ IPv4 router mode forwards selected LAN traffic through a verified tunnel.
