@@ -15,6 +15,10 @@ default route stays in place and only explicit non-default `AllowedIPs`
 prefixes are routed through WireGuard. Connected Wi-Fi/Ethernet networks keep
 their direct routes. Routes are restored when the tunnel stops or a new config
 replaces the active one.
+After `utun0` receives an IP address, the portal runs
+`/usr/local/bin/vpn-gateway.sh` once for that config apply. Install supplies
+that script and `/etc/pf.vpn.conf` if those files do not already exist. The PF
+rules use `en0` and `en1` by default; adjust them to match device interfaces.
 Portal shutdown on interrupt, `SIGTERM`, `SIGHUP`, or `SIGQUIT` runs tunnel
 cleanup before exit, restoring managed routes and stopping `wireguard-go`.
 `SIGKILL` and power loss cannot run process cleanup.
