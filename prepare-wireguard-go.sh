@@ -4,7 +4,7 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 WIREGUARD_DIR="$ROOT/wireguard-go"
 EXPECTED_COMMIT="da19db415a588e72fb8b13e5b5aa0b97db7cc30b"
-PATCHES="$ROOT/patches/wireguard-go-uapi-socket.patch $ROOT/patches/wireguard-go-neon.patch"
+PATCHES="$ROOT/patches/wireguard-go-uapi-socket.patch $ROOT/patches/wireguard-go-neon.patch $ROOT/patches/wireguard-go-data-path.patch"
 
 if [ ! -e "$WIREGUARD_DIR/.git" ]; then
     echo "Initialize the wireguard-go submodule." >&2

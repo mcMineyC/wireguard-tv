@@ -4,7 +4,7 @@ package chachapoly
 
 /*
 // Thumb-2, because the iOS form of the assembly does not assemble in ARM mode.
-#cgo CFLAGS: -O2 -mthumb
+#cgo CFLAGS: -O2 -mthumb -Wno-atomic-alignment
 #include "glue.h"
 */
 import "C"

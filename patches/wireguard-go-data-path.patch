@@ -1,0 +1,908 @@
+diff --git a/conn/bind_ios.go b/conn/bind_ios.go
+new file mode 100644
+index 0000000..1c21ce0
+--- /dev/null
++++ b/conn/bind_ios.go
+@@ -0,0 +1,131 @@
++// +build ios
++
++/* SPDX-License-Identifier: MIT
++ *
++ * Copyright (C) 2017-2020 WireGuard LLC. All Rights Reserved.
++ */
++
++package conn
++
++import (
++	"net"
++	"sync"
++	"sync/atomic"
++	"syscall"
++)
++
++// BlockingTimeout is how long a read from a blocking socket waits, and so how long Close may take.
++var BlockingTimeout = syscall.Timeval{Usec: 300000}
++
++/* BlockingBind has a blocking IPv4 socket that Go's network poller doesn't know: being woken by the poller
++ * for each packet is what makes Go slow on the Apple TV 3. IPv6 works as in nativeBind.
++ */
++type BlockingBind struct {
++	nativeBind
++	fd     int
++	closed uint32
++	inUse  sync.RWMutex
++}
++
++func createBind(port uint16) (Bind, uint16, error) {
++	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0)
++	if err != nil {
++		return nil, 0, err
++	}
++	fail := func(err error) (Bind, uint16, error) {
++		syscall.Close(fd)
++		return nil, 0, err
++	}
++	syscall.CloseOnExec(fd)
++	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &BlockingTimeout); err != nil {
++		return fail(err)
++	}
++	// Packets come in bursts; the default of 192 KB loses some.
++	syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 1<<20)
++	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Port: int(port)}); err != nil {
++		return fail(err)
++	}
++	address, err := syscall.Getsockname(fd)
++	if err != nil {
++		return fail(err)
++	}
++	chosen := address.(*syscall.SockaddrInet4).Port
++	bind := &BlockingBind{fd: fd}
++	bind.ipv6, _, err = listenNet("udp6", chosen)
++	if err != nil && extractErrno(err) != syscall.EAFNOSUPPORT {
++		return fail(err)
++	}
++	return bind, uint16(chosen), nil
++}
++
++// Acquire returns the IPv4 socket, which stays open until Release. It is false once the bind is closed.
++func (bind *BlockingBind) Acquire() (int, bool) {
++	bind.inUse.RLock()
++	if atomic.LoadUint32(&bind.closed) != 0 {
++		bind.inUse.RUnlock()
++		return -1, false
++	}
++	return bind.fd, true
++}
++
++func (bind *BlockingBind) Release() { bind.inUse.RUnlock() }
++
++func (bind *BlockingBind) Close() error {
++	if !atomic.CompareAndSwapUint32(&bind.closed, 0, 1) {
++		return nil
++	}
++	err := bind.nativeBind.Close()
++	bind.inUse.Lock()
++	defer bind.inUse.Unlock()
++	if closeErr := syscall.Close(bind.fd); err == nil {
++		err = closeErr
++	}
++	return err
++}
++
++func (bind *BlockingBind) ReceiveIPv4(buff []byte) (int, Endpoint, error) {
++	for {
++		fd, ok := bind.Acquire()
++		if !ok {
++			return 0, nil, syscall.EBADF
++		}
++		n, from, err := syscall.Recvfrom(fd, buff, 0)
++		bind.Release()
++		if err == syscall.EAGAIN || err == syscall.EINTR {
++			continue
++		}
++		if err != nil {
++			return 0, nil, err
++		}
++		address := from.(*syscall.SockaddrInet4)
++		return n, IPv4Endpoint(address.Addr, address.Port), nil
++	}
++}
++
++func (bind *BlockingBind) Send(buff []byte, endpoint Endpoint) error {
++	address, port, ok := EndpointIPv4(endpoint)
++	if !ok {
++		return bind.nativeBind.Send(buff, endpoint)
++	}
++	fd, ok := bind.Acquire()
++	if !ok {
++		return syscall.EBADF
++	}
++	defer bind.Release()
++	return syscall.Sendto(fd, buff, 0, &syscall.SockaddrInet4{Addr: address, Port: port})
++}
++
++func IPv4Endpoint(address [4]byte, port int) Endpoint {
++	return (*NativeEndpoint)(&net.UDPAddr{IP: append(net.IP(nil), address[:]...), Port: port})
++}
++
++// EndpointIPv4 is false for an IPv6 endpoint.
++func EndpointIPv4(endpoint Endpoint) (address [4]byte, port int, ok bool) {
++	native, isNative := endpoint.(*NativeEndpoint)
++	if !isNative || native == nil {
++		return address, 0, false
++	}
++	ip := native.IP.To4()
++	copy(address[:], ip)
++	return address, native.Port, ip != nil
++}
+diff --git a/conn/bind_other.go b/conn/bind_other.go
+new file mode 100644
+index 0000000..3a55da1
+--- /dev/null
++++ b/conn/bind_other.go
+@@ -0,0 +1,10 @@
++// +build !linux,!ios android
++
++/* SPDX-License-Identifier: MIT
++ *
++ * Copyright (C) 2017-2020 WireGuard LLC. All Rights Reserved.
++ */
++
++package conn
++
++func createBind(port uint16) (Bind, uint16, error) { return createNativeBind(port) }
+diff --git a/conn/conn_default.go b/conn/conn_default.go
+index 8be3c9d..67f5cb4 100644
+--- a/conn/conn_default.go
++++ b/conn/conn_default.go
+@@ -96,7 +96,7 @@ func extractErrno(err error) error {
+ 	return syscallErr.Err
+ }
+ 
+-func createBind(uport uint16) (Bind, uint16, error) {
++func createNativeBind(uport uint16) (Bind, uint16, error) {
+ 	var err error
+ 	var bind nativeBind
+ 
+diff --git a/device/device.go b/device/device.go
+index c440679..bdf176c 100644
+--- a/device/device.go
++++ b/device/device.go
+@@ -20,6 +20,7 @@ import (
+ )
+ 
+ type Device struct {
++	pumps    pumps
+ 	isUp     AtomicBool // device is (going) up
+ 	isClosed AtomicBool // device is closed? (acting as guard)
+ 	log      *Logger
+diff --git a/device/inline.go b/device/inline.go
+new file mode 100644
+index 0000000..8329469
+--- /dev/null
++++ b/device/inline.go
+@@ -0,0 +1,163 @@
++/* SPDX-License-Identifier: MIT
++ *
++ * Copyright (C) 2017-2020 WireGuard LLC. All Rights Reserved.
++ */
++
++package device
++
++import (
++	"encoding/binary"
++	"net"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"golang.org/x/crypto/chacha20poly1305"
++	"golang.org/x/net/ipv4"
++	"golang.org/x/net/ipv6"
++
++	"golang.zx2c4.com/wireguard/conn"
++)
++
++/* Handles a data packet completely in the routine that read it, instead of through the queues.
++ * The loops in pump_ios.go give single packets back to Go; those must be done before the loop goes on,
++ * or they would arrive late. Packets that have to wait for a handshake still take the queues.
++ */
++
++type inlineState struct {
++	receiveLock  sync.Mutex // the IPv4 and IPv6 readers share the replay filter
++	receiveNonce [chacha20poly1305.NonceSize]byte
++	sendNonce    [chacha20poly1305.NonceSize]byte // only for RoutineReadFromTUN
++	lastSent     uint32                           // chachapoly.Millis of the last data packet
++	lastReceived uint32
++}
++
++// sendInline encrypts and sends a packet from the TUN device. It is false if the packet has to take the queues.
++func (peer *Peer) sendInline(elem *QueueOutboundElement) bool {
++	device := peer.device
++	if len(peer.queue.nonce) != 0 || peer.queue.packetInNonceQueueIsAwaitingKey.Get() {
++		return false
++	}
++	keypair := peer.keypairs.Current()
++	if keypair == nil || atomic.LoadUint64(&keypair.sendNonce) >= RejectAfterMessages ||
++		time.Since(keypair.created) >= RejectAfterTime {
++		return false
++	}
++	counter := atomic.AddUint64(&keypair.sendNonce, 1) - 1
++	if counter >= RejectAfterMessages {
++		atomic.StoreUint64(&keypair.sendNonce, RejectAfterMessages)
++		return false
++	}
++
++	header := elem.buffer[:MessageTransportHeaderSize]
++	binary.LittleEndian.PutUint32(header[0:4], MessageTransportType)
++	binary.LittleEndian.PutUint32(header[4:8], keypair.remoteIndex)
++	binary.LittleEndian.PutUint64(header[8:16], counter)
++
++	atomic.StoreUint32(&peer.inline.lastSent, clockMillis())
++	paddingSize := calculatePaddingSize(len(elem.packet), int(atomic.LoadInt32(&device.tun.mtu)))
++	for i := 0; i < paddingSize; i++ {
++		elem.packet = append(elem.packet, 0)
++	}
++
++	nonce := peer.inline.sendNonce[:]
++	binary.LittleEndian.PutUint64(nonce[4:], counter)
++	packet := keypair.send.Seal(header, nonce, elem.packet, nil)
++
++	// as RoutineSequentialSender does
++
++	peer.timersAnyAuthenticatedPacketTraversal()
++	peer.timersAnyAuthenticatedPacketSent()
++	err := peer.SendBuffer(packet)
++	peer.timersDataSent()
++	if err != nil {
++		device.log.Error.Println(peer, "- Failed to send data packet", err)
++		return true
++	}
++	peer.keepKeyFreshSending()
++	return true
++}
++
++// receiveInline decrypts a transport message and writes its packet to the TUN device. The buffer is free afterwards.
++func (peer *Peer) receiveInline(keypair *Keypair, buffer *[MaxMessageSize]byte, message []byte, endpoint conn.Endpoint) {
++	device := peer.device
++	if !peer.isRunning.Get() {
++		return
++	}
++	peer.inline.receiveLock.Lock()
++	defer peer.inline.receiveLock.Unlock()
++
++	counter := message[MessageTransportOffsetCounter:MessageTransportOffsetContent]
++	content := message[MessageTransportOffsetContent:]
++	nonce := peer.inline.receiveNonce[:]
++	copy(nonce[4:], counter)
++	packet, err := keypair.receive.Open(content[:0], nonce, content, nil)
++	if err != nil {
++		return
++	}
++
++	// as RoutineSequentialReceiver does
++
++	if !keypair.replayFilter.ValidateCounter(binary.LittleEndian.Uint64(counter), RejectAfterMessages) {
++		return
++	}
++	atomic.StoreUint32(&peer.inline.lastReceived, clockMillis())
++	peer.SetEndpointFromPacket(endpoint)
++	if peer.ReceivedWithKeypair(keypair) {
++		peer.timersHandshakeComplete()
++		select {
++		case peer.signals.newKeypairArrived <- struct{}{}:
++		default:
++		}
++	}
++	peer.keepKeyFreshReceiving()
++	peer.timersAnyAuthenticatedPacketTraversal()
++	peer.timersAnyAuthenticatedPacketReceived()
++	atomic.AddUint64(&peer.stats.rxBytes, uint64(len(packet)+MinMessageSize))
++
++	if len(packet) == 0 {
++		device.log.Debug.Println(peer, "- Receiving keepalive packet")
++		return
++	}
++	peer.timersDataReceived()
++
++	// strip the padding and verify the source
++
++	var length int
++	var source *Peer
++	switch packet[0] >> 4 {
++	case ipv4.Version:
++		if len(packet) < ipv4.HeaderLen {
++			return
++		}
++		length = int(binary.BigEndian.Uint16(packet[IPv4offsetTotalLength:]))
++		if length > len(packet) || length < ipv4.HeaderLen {
++			return
++		}
++		source = device.allowedips.LookupIPv4(packet[IPv4offsetSrc : IPv4offsetSrc+net.IPv4len])
++	case ipv6.Version:
++		if len(packet) < ipv6.HeaderLen {
++			return
++		}
++		length = int(binary.BigEndian.Uint16(packet[IPv6offsetPayloadLength:])) + ipv6.HeaderLen
++		if length > len(packet) {
++			return
++		}
++		source = device.allowedips.LookupIPv6(packet[IPv6offsetSrc : IPv6offsetSrc+net.IPv6len])
++	default:
++		device.log.Info.Println("Packet with invalid IP version from", peer)
++		return
++	}
++	if source != peer {
++		device.log.Info.Println("Packet with disallowed source address from", peer)
++		return
++	}
++
++	offset := MessageTransportOffsetContent
++	if _, err := device.tun.device.Write(buffer[:offset+length], offset); err != nil && !device.isClosed.Get() {
++		device.log.Error.Println("Failed to write packet to TUN device:", err)
++	}
++	if err := device.tun.device.Flush(); err != nil {
++		device.log.Error.Printf("Unable to flush packets: %v", err)
++	}
++}
+diff --git a/device/peer.go b/device/peer.go
+index 78204bb..423a555 100644
+--- a/device/peer.go
++++ b/device/peer.go
+@@ -73,6 +73,7 @@ type Peer struct {
+ 	}
+ 
+ 	cookieGenerator CookieGenerator
++	inline          inlineState
+ }
+ 
+ func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {
+diff --git a/device/pump_default.go b/device/pump_default.go
+new file mode 100644
+index 0000000..a1c02a8
+--- /dev/null
++++ b/device/pump_default.go
+@@ -0,0 +1,22 @@
++// +build !arm !ios
++
++/* SPDX-License-Identifier: MIT
++ *
++ * Copyright (C) 2017-2020 WireGuard LLC. All Rights Reserved.
++ */
++
++package device
++
++import "golang.zx2c4.com/wireguard/conn"
++
++func (device *Device) readFromTUN(buffer *[MaxMessageSize]byte, offset int) (int, error) {
++	return device.tun.device.Read(buffer[:], offset)
++}
++
++func (device *Device) receiveIPv4(bind conn.Bind, buffer *[MaxMessageSize]byte) (int, conn.Endpoint, error) {
++	return bind.ReceiveIPv4(buffer[:])
++}
++
++func clockMillis() uint32 { return 0 }
++
++type pumps struct{}
+diff --git a/device/pump_ios.go b/device/pump_ios.go
+new file mode 100644
+index 0000000..1dea225
+--- /dev/null
++++ b/device/pump_ios.go
+@@ -0,0 +1,190 @@
++// +build arm,ios
++
++/* SPDX-License-Identifier: MIT
++ *
++ * Copyright (C) 2017-2020 WireGuard LLC. All Rights Reserved.
++ */
++
++package device
++
++import (
++	"sync/atomic"
++	"syscall"
++	"time"
++	"unsafe"
++
++	"golang.zx2c4.com/wireguard/chachapoly"
++	"golang.zx2c4.com/wireguard/conn"
++)
++
++/* Runs the loops of chachapoly/pump_arm.c. In between, Go sees the packets they don't handle, and catches up
++ * with the timers and counters.
++ */
++
++func clockMillis() uint32 { return chachapoly.Millis() }
++
++type blockingTUN interface{ BlockingFD() int }
++
++// soloPeer is the peer that all tunnel traffic belongs to: the only one, with 0.0.0.0/0 as its allowed IPs.
++// Any other set-up works without the loops.
++func (device *Device) soloPeer() (peer *Peer, ipv6 bool) {
++	device.peers.RLock()
++	defer device.peers.RUnlock()
++	if len(device.peers.keyMap) != 1 {
++		return nil, false
++	}
++	for _, peer = range device.peers.keyMap {
++	}
++	table := &device.allowedips
++	table.mutex.RLock()
++	defer table.mutex.RUnlock()
++	all := func(root *trieEntry) bool { return root != nil && root.cidr == 0 && root.peer == peer }
++	if !all(table.IPv4) || !peer.isRunning.Get() {
++		return nil, false
++	}
++	return peer, all(table.IPv6)
++}
++
++// session returns what the loops need to know. The keypair is nil if Go has to do the work.
++func (device *Device) session() (peer *Peer, keypair *Keypair, address [4]byte, port int, ipv6 bool) {
++	peer, ipv6 = device.soloPeer()
++	if peer == nil {
++		return
++	}
++	current := peer.keypairs.Current()
++	if current == nil || time.Since(current.created) >= RejectAfterTime-time.Second {
++		return
++	}
++	peer.RLock()
++	defer peer.RUnlock()
++	var ok bool
++	if address, port, ok = conn.EndpointIPv4(peer.endpoint); ok {
++		keypair = current
++	}
++	return
++}
++
++func (device *Device) readFromTUN(buffer *[MaxMessageSize]byte, offset int) (int, error) {
++	tun, ok := device.tun.device.(blockingTUN)
++	if !ok {
++		return device.tun.device.Read(buffer[:], offset)
++	}
++	pump := &device.pumps.send
++	var unused [1]struct {
++		counter uint64
++		sent    uint32
++	}
++	for {
++		peer, keypair, address, port, ipv6 := device.session()
++		if peer != nil && (len(peer.queue.nonce) != 0 || peer.queue.packetInNonceQueueIsAwaitingKey.Get()) {
++			keypair = nil
++		}
++		fd := -1
++		device.net.RLock()
++		bind, _ := device.net.bind.(*conn.BlockingBind)
++		device.net.RUnlock()
++		if bind == nil {
++			keypair = nil
++		} else if keypair != nil {
++			if fd, ok = bind.Acquire(); !ok {
++				bind, keypair = nil, nil
++			}
++		}
++		mtu := int(atomic.LoadInt32(&device.tun.mtu))
++		var size int
++		var err error
++		if keypair == nil {
++			pump.Setup(-1, tun.BlockingFD(), mtu, false, nil, 0, address, 0)
++			size, err = pump.Send(buffer[:], &unused[0].counter, &unused[0].sent)
++		} else {
++			pump.Setup(fd, tun.BlockingFD(), mtu, ipv6, keypair.send, keypair.remoteIndex, address, port)
++			size, err = pump.Send(buffer[:], &keypair.sendNonce, &peer.inline.lastSent)
++			bind.Release()
++			packets, bytes, failed, sendErr := pump.Results()
++			if failed > 0 {
++				device.log.Error.Println(peer, "- Failed to send", failed, "data packets, the last with", sendErr)
++			}
++			if packets > 0 {
++				atomic.AddUint64(&peer.stats.txBytes, bytes)
++				peer.catchUpTimers(true)
++				peer.keepKeyFreshSending()
++			}
++		}
++		if err != nil || size > 0 {
++			return size, err
++		}
++		if device.isClosed.Get() {
++			return 0, syscall.EBADF
++		}
++	}
++}
++
++func (device *Device) receiveIPv4(bind conn.Bind, buffer *[MaxMessageSize]byte) (int, conn.Endpoint, error) {
++	blocking, ok := bind.(*conn.BlockingBind)
++	tun, tunOK := device.tun.device.(blockingTUN)
++	if !ok || !tunOK {
++		return bind.ReceiveIPv4(buffer[:])
++	}
++	pump := &device.pumps.receive
++	for {
++		peer, keypair, address, port, ipv6 := device.session()
++		fd, ok := blocking.Acquire()
++		if !ok {
++			return 0, nil, syscall.EBADF
++		}
++		var size, fromPort int
++		var from [4]byte
++		var err error
++		if keypair == nil {
++			pump.Setup(fd, -1, 0, false, nil, 0, address, 0)
++			var unused uint32
++			size, from, fromPort, err = pump.Receive(buffer[:], nil, &unused)
++			blocking.Release()
++		} else {
++			pump.Setup(fd, tun.BlockingFD(), 0, ipv6, keypair.receive, keypair.localIndex, address, port)
++			peer.inline.receiveLock.Lock()
++			size, from, fromPort, err = pump.Receive(buffer[:], unsafe.Pointer(&keypair.replayFilter), &peer.inline.lastReceived)
++			peer.inline.receiveLock.Unlock()
++			blocking.Release()
++			packets, bytes, failed, writeErr := pump.Results()
++			if failed > 0 && !device.isClosed.Get() {
++				device.log.Error.Println("Failed to write", failed, "packets to TUN device, the last with", writeErr)
++			}
++			if packets > 0 {
++				atomic.AddUint64(&device.pumps.received, packets)
++				atomic.AddUint64(&peer.stats.rxBytes, bytes)
++				peer.catchUpTimers(false)
++				peer.keepKeyFreshReceiving()
++			}
++		}
++		if err != nil {
++			return 0, nil, err
++		}
++		if size > 0 {
++			return size, conn.IPv4Endpoint(from, fromPort), nil
++		}
++	}
++}
++
++// catchUpTimers does what the timers' functions would have done packet by packet. Both loops run at the same time,
++// so what counts is which direction had the last packet.
++func (peer *Peer) catchUpTimers(sent bool) {
++	peer.timersAnyAuthenticatedPacketTraversal()
++	lastWasSent := int32(atomic.LoadUint32(&peer.inline.lastSent)-atomic.LoadUint32(&peer.inline.lastReceived)) >= 0
++	if sent || lastWasSent {
++		peer.timersAnyAuthenticatedPacketSent()
++	}
++	if !sent || !lastWasSent {
++		peer.timersAnyAuthenticatedPacketReceived()
++	}
++	if lastWasSent {
++		peer.timersDataSent()
++	} else {
++		peer.timersDataReceived()
++	}
++}
++
++type pumps struct {
++	received      uint64 // packets, for the test
++	send, receive chachapoly.Pump
++}
+diff --git a/device/pump_ios_test.go b/device/pump_ios_test.go
+new file mode 100644
+index 0000000..d142d51
+--- /dev/null
++++ b/device/pump_ios_test.go
+@@ -0,0 +1,193 @@
++// +build arm,ios
++
++/* SPDX-License-Identifier: MIT
++ *
++ * Copyright (C) 2017-2020 WireGuard LLC. All Rights Reserved.
++ */
++
++package device
++
++import (
++	"bufio"
++	"encoding/binary"
++	"encoding/hex"
++	"fmt"
++	"math/rand"
++	"os"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"golang.zx2c4.com/wireguard/conn"
++	"golang.zx2c4.com/wireguard/tun"
++)
++
++// A TUN device made of a socket pair. Like utun, it has 4 bytes before each packet.
++type pairTUN struct {
++	fd     int
++	events chan tun.Event
++}
++
++func newPairTUN(t *testing.T) (*pairTUN, *os.File) {
++	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_DGRAM, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, fd := range fds {
++		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 1<<18)
++		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1<<18)
++	}
++	syscall.SetsockoptTimeval(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &conn.BlockingTimeout)
++	p := &pairTUN{fds[0], make(chan tun.Event, 5)}
++	p.events <- tun.EventUp
++	return p, os.NewFile(uintptr(fds[1]), "pair")
++}
++func (p *pairTUN) BlockingFD() int        { return p.fd }
++func (p *pairTUN) File() *os.File         { return nil }
++func (p *pairTUN) Flush() error           { return nil }
++func (p *pairTUN) MTU() (int, error)      { return 1420, nil }
++func (p *pairTUN) Name() (string, error)  { return "pair", nil }
++func (p *pairTUN) Events() chan tun.Event { return p.events }
++func (p *pairTUN) Close() error           { close(p.events); return nil }
++func (p *pairTUN) Read([]byte, int) (int, error) {
++	panic("the pump should read")
++}
++func (p *pairTUN) Write(b []byte, offset int) (int, error) {
++	b = b[offset-4:]
++	copy(b, []byte{0, 0, 0, syscall.AF_INET})
++	return syscall.Write(p.fd, b)
++}
++
++func TestPumpCarriesTraffic(t *testing.T) {
++	var keys [2]NoisePrivateKey
++	for i := range keys {
++		key, err := newPrivateKey()
++		if err != nil {
++			t.Fatal(err)
++		}
++		keys[i] = key
++	}
++	var devices [2]*Device
++	var ends [2]*os.File
++	const port = 53511
++	for i := range devices {
++		pair, end := newPairTUN(t)
++		ends[i] = end
++		devices[i] = NewDevice(pair, NewLogger(LogLevelError, fmt.Sprintf("dev%d ", i)))
++		private, public := keys[i], keys[1-i].publicKey()
++		config := fmt.Sprintf("private_key=%s\nlisten_port=%d\nreplace_peers=true\npublic_key=%s\nreplace_allowed_ips=true\nallowed_ip=0.0.0.0/0\nendpoint=127.0.0.1:%d\n",
++			hex.EncodeToString(private[:]), port+i, hex.EncodeToString(public[:]), port+1-i)
++		if err := devices[i].IpcSetOperation(bufio.NewReader(strings.NewReader(config))); err != nil {
++			t.Fatal(err)
++		}
++		devices[i].Up()
++	}
++	peer := func(i int) *Peer { return devices[i].LookupPeer(keys[1-i].publicKey()) }
++
++	var received, late [2]uint32
++	var stop uint32
++	var done sync.WaitGroup
++	for i := range devices {
++		i := i
++		done.Add(2)
++		go func() { // send numbered packets, not more than 64 ahead of what arrived
++			defer done.Done()
++			random := rand.New(rand.NewSource(int64(i)))
++			for n := uint32(0); atomic.LoadUint32(&stop) == 0; {
++				if n-atomic.LoadUint32(&received[1-i]) > 64 {
++					time.Sleep(time.Millisecond)
++					continue
++				}
++				packet := make([]byte, 4+28+random.Intn(1393))
++				for k := range packet {
++					packet[k] = byte(n) + byte(k)
++				}
++				copy(packet, []byte{0, 0, 0, syscall.AF_INET, 0x45})
++				binary.BigEndian.PutUint16(packet[6:], uint16(len(packet)-4))
++				binary.BigEndian.PutUint32(packet[28:], n)
++				if _, err := ends[i].Write(packet); err != nil {
++					time.Sleep(time.Millisecond)
++					continue
++				}
++				n++
++			}
++		}()
++		go func() {
++			defer done.Done()
++			buffer := make([]byte, 2000)
++			fd := int(ends[i].Fd())
++			syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &conn.BlockingTimeout)
++			for want := uint32(0); atomic.LoadUint32(&stop) == 0; {
++				size, err := syscall.Read(fd, buffer)
++				if err != nil {
++					continue
++				}
++				n := binary.BigEndian.Uint32(buffer[28:])
++				if int(binary.BigEndian.Uint16(buffer[6:])) != size-4 {
++					t.Errorf("dev%d: packet %d has length %d", i, n, size-4)
++				}
++				for k := 32; k < size; k++ {
++					if buffer[k] != byte(n)+byte(k) {
++						t.Errorf("dev%d: packet %d is damaged at %d", i, n, k)
++						break
++					}
++				}
++				if n < want { // possible while packets that waited for the handshake are still in the queues
++					atomic.AddUint32(&late[i], 1)
++					continue
++				}
++				want = n + 1
++				atomic.StoreUint32(&received[i], want)
++			}
++		}()
++	}
++
++	keypairs := map[*Keypair]bool{}
++	for second := 0; second < 6; second++ {
++		time.Sleep(time.Second)
++		keypairs[peer(0).keypairs.Current()] = true
++		peer(second % 2).handshake.mutex.Lock()
++		peer(second % 2).handshake.lastSentHandshake = time.Now().Add(-RekeyTimeout - time.Second)
++		peer(second % 2).handshake.mutex.Unlock()
++		peer(second % 2).SendHandshakeInitiation(false)
++	}
++	atomic.StoreUint32(&stop, 1)
++	done.Wait()
++	for i := range devices {
++		total, pumped := atomic.LoadUint32(&received[i]), atomic.LoadUint64(&devices[i].pumps.received)
++		t.Logf("dev%d received %d packets, %d of them without Go; rx_bytes %d", i, total, pumped, atomic.LoadUint64(&peer(i).stats.rxBytes))
++		if n := atomic.LoadUint32(&late[i]); n > 64 {
++			t.Errorf("%d packets came late", n)
++		}
++		if total < 1000 || pumped < uint64(total)*8/10 {
++			t.Error("too few")
++		}
++	}
++	if len(keypairs) < 3 {
++		t.Errorf("only %d key pairs were used", len(keypairs))
++	}
++
++	// Removing the peer has to end it at once, also while the loops wait.
++	devices[1].RemoveAllPeers()
++	time.Sleep(150 * time.Millisecond)
++	for { // what arrived before
++		if _, err := syscall.Read(int(ends[1].Fd()), make([]byte, 2000)); err != nil {
++			break
++		}
++	}
++	packet := append([]byte{0, 0, 0, syscall.AF_INET, 0x45, 0, 0, 28}, make([]byte, 24)...)
++	ends[0].Write(packet)
++	if n, err := syscall.Read(int(ends[1].Fd()), make([]byte, 2000)); err == nil {
++		t.Errorf("got %d bytes from a removed peer", n)
++	}
++	started := time.Now()
++	for i := range devices {
++		devices[i].Close()
++	}
++	if took := time.Since(started); took > 3*time.Second {
++		t.Errorf("closing took %v", took)
++	}
++}
+diff --git a/device/receive.go b/device/receive.go
+index e4a94b5..1548d39 100644
+--- a/device/receive.go
++++ b/device/receive.go
+@@ -118,7 +118,7 @@ func (device *Device) RoutineReceiveIncoming(IP int, bind conn.Bind) {
+ 
+ 		switch IP {
+ 		case ipv4.Version:
+-			size, endpoint, err = bind.ReceiveIPv4(buffer[:])
++			size, endpoint, err = device.receiveIPv4(bind, buffer)
+ 		case ipv6.Version:
+ 			size, endpoint, err = bind.ReceiveIPv6(buffer[:])
+ 		default:
+@@ -170,28 +170,7 @@ func (device *Device) RoutineReceiveIncoming(IP int, bind conn.Bind) {
+ 				continue
+ 			}
+ 
+-			// create work element
+-			peer := value.peer
+-			elem := device.GetInboundElement()
+-			elem.packet = packet
+-			elem.buffer = buffer
+-			elem.keypair = keypair
+-			elem.dropped = AtomicFalse
+-			elem.endpoint = endpoint
+-			elem.counter = 0
+-			elem.Mutex = sync.Mutex{}
+-			elem.Lock()
+-
+-			// add to decryption queues
+-
+-			peer.queue.RLock()
+-			if peer.isRunning.Get() {
+-				if device.addToInboundAndDecryptionQueues(peer.queue.inbound, device.queue.decryption, elem) {
+-					buffer = device.GetMessageBuffer()
+-				}
+-			}
+-			peer.queue.RUnlock()
+-
++			value.peer.receiveInline(keypair, buffer, packet, endpoint)
+ 			continue
+ 
+ 		// otherwise it is a fixed size & handshake related packet
+diff --git a/device/send.go b/device/send.go
+index d202b62..b0687d9 100644
+--- a/device/send.go
++++ b/device/send.go
+@@ -266,7 +266,7 @@ func (device *Device) RoutineReadFromTUN() {
+ 		// read packet
+ 
+ 		offset := MessageTransportHeaderSize
+-		size, err := device.tun.device.Read(elem.buffer[:], offset)
++		size, err := device.readFromTUN(elem.buffer, offset)
+ 
+ 		if err != nil {
+ 			if !device.isClosed.Get() {
+@@ -312,6 +312,10 @@ func (device *Device) RoutineReadFromTUN() {
+ 
+ 		// insert into nonce/pre-handshake queue
+ 
++		if peer.isRunning.Get() && peer.sendInline(elem) {
++			continue
++		}
++
+ 		peer.queue.RLock()
+ 		if peer.isRunning.Get() {
+ 			if peer.queue.packetInNonceQueueIsAwaitingKey.Get() {
+diff --git a/tun/socket_darwin.go b/tun/socket_darwin.go
+new file mode 100644
+index 0000000..a989598
+--- /dev/null
++++ b/tun/socket_darwin.go
+@@ -0,0 +1,12 @@
++// +build !ios
++
++/* SPDX-License-Identifier: MIT
++ *
++ * Copyright (C) 2017-2020 WireGuard LLC. All Rights Reserved.
++ */
++
++package tun
++
++import "syscall"
++
++func prepareSocket(fd int) error { return syscall.SetNonblock(fd, true) }
+diff --git a/tun/socket_ios.go b/tun/socket_ios.go
+new file mode 100644
+index 0000000..fd1bd4d
+--- /dev/null
++++ b/tun/socket_ios.go
+@@ -0,0 +1,22 @@
++// +build ios
++
++/* SPDX-License-Identifier: MIT
++ *
++ * Copyright (C) 2017-2020 WireGuard LLC. All Rights Reserved.
++ */
++
++package tun
++
++import (
++	"syscall"
++
++	"golang.zx2c4.com/wireguard/conn"
++)
++
++// Blocking, so that Go's network poller leaves it alone; see conn.BlockingBind.
++func prepareSocket(fd int) error {
++	return syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &conn.BlockingTimeout)
++}
++
++// BlockingFD is the socket itself. os.File's Fd would do the same here, but promises less.
++func (tun *NativeTun) BlockingFD() int { return int(tun.tunFile.Fd()) }
+diff --git a/tun/tun_darwin.go b/tun/tun_darwin.go
+index 7a06af5..b78ad38 100644
+--- a/tun/tun_darwin.go
++++ b/tun/tun_darwin.go
+@@ -132,7 +132,7 @@ func CreateTUN(name string, mtu int) (Device, error) {
+ 		return nil, err
+ 	}
+ 
+-	err = syscall.SetNonblock(fd, true)
++	err = prepareSocket(fd)
+ 	if err != nil {
+ 		return nil, err
+ 	}

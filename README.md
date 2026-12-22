@@ -35,9 +35,10 @@ GO_ROOT=/path/to/go-1.14.15 ./build-portal-armv7.sh
 make -C atv-app
 ```
 
-`build-armv7.sh` applies two small tracked patches to wireguard-go: one gives
-its UAPI socket group access to the TV app, the other encrypts data packets with
-OpenSSL's NEON code (`neon/chachapoly`, Apache License 2.0). The upstream submodule remains pinned
+`build-armv7.sh` applies three tracked patches to wireguard-go: one gives
+its UAPI socket group access to the TV app, one encrypts data packets with
+OpenSSL's NEON code (`neon/chachapoly`, Apache License 2.0), and one moves
+packets in C instead of Go. `docs/performance.md` has the reasons and numbers. The upstream submodule remains pinned
 to commit `da19db415a588e72fb8b13e5b5aa0b97db7cc30`.
 
 To install portal/app directly over SSH:

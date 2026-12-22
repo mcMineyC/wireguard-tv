@@ -7,7 +7,7 @@
 - Pinned `wireguard-go` to upstream snapshot commit `da19db415a588e72fb8b13e5b5aa0b97db7cc30b` (2020-11-18; module declares Go 1.13), avoiding newer standard-library APIs and module requirements.
 - `./build-armv7.sh` builds `./dist/wireguard-go-armv7` against the iPhoneOS 9.3 SDK in `FRKit/vendor/sdk` (`FRKit/tools/setup-sdk.sh` fetches it) with iOS 8.0 minimum, matching Apple TV Software 7.x. `IOS_SDK` can override SDK location. The build uses `GOOS=darwin GOARCH=arm GOARM=7` and Go 1.14.15.
 - The Apple TV answers on its Wi-Fi address (also from other networks), on 10.77.0.1 from the cable, and on its tunnel address. The first needs a second default route scoped to the uplink, which the portal adds (`addUplinkScopedDefault`).
-- Data packets use OpenSSL's NEON ChaCha20-Poly1305 (`neon/chachapoly`), and wireguard-go is built with `-tags ios`, so the portal caps the tunnel MTU at 1668. Measurements, limits and how to measure: `docs/performance.md`.
+- Data packets use OpenSSL's NEON ChaCha20-Poly1305 (`neon/chachapoly`) and go through a loop in C instead of Go (`pump_arm.c`, `patches/wireguard-go-data-path.patch`). wireguard-go is built with `-tags ios`, so the portal caps the tunnel MTU at 1668. Measurements, limits and how to measure: `docs/performance.md`.
 - After copying binary to device, sign it there with `/usr/bin/ldid -S /usr/local/bin/wireguard-go`. Host-side `ldid` signature was killed by this Apple TV; device-side signing made it executable.
 - WireGuard's Darwin TUN implementation uses Apple's `utun` control socket. The supplied release uses UAPI over a Unix socket at `/var/run/wireguard/<interface>.sock`.
 - Installed executable: `/usr/local/bin/wireguard-go`.
@@ -67,8 +67,8 @@ No device credentials, tokens, or IP addresses belong in this handoff or `env.sh
   uses only the official WireGuard snake mark, with localized bundle-name
   strings included in the `.frappliance`. App UI uses a red theme.
 - The root repository pins `wireguard-go` as a submodule and applies
-  `patches/wireguard-go-uapi-socket.patch` and `patches/wireguard-go-neon.patch`
-  at build time. Keep the upstream commit pinned and preserve the patches; do not commit local modifications to
+  `wireguard-go-uapi-socket`, `wireguard-go-neon` and `wireguard-go-data-path` from
+  `patches/` at build time. Keep the upstream commit pinned and preserve the patches; do not commit local modifications to
   the nested repository itself.
 - `README.md` documents manual builds, package installation, router routes,
   and release requirements. `.gitignore` excludes the local SDK, toolchains,
