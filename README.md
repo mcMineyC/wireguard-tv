@@ -56,9 +56,9 @@ To build everything and pack it as `out/WireGuardTV_1.0.0.deb`:
 GO_ROOT=/path/to/go-1.14.15 packaging/build-deb.sh 1.0.0
 ```
 
-Install on the Apple TV with its package manager or `dpkg -i`. Package
-dependencies install `dnsmasq` (for the optional DHCP server) and `ldid`
-(required to sign binaries on-device). The `.deb` installs the app, portal,
+Install on the Apple TV with its package manager or `dpkg -i`. The package
+needs `ldid`, which signs the binaries on the device. The optional DHCP server also needs `dnsmasq`; install that
+separately if a package source has it. The `.deb` installs the app, portal,
 launcher, WireGuard-Go, and web assets.
 
 ## Router mode
