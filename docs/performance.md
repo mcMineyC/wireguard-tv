@@ -37,7 +37,21 @@ that is not confirmed. Go's CPU profiler does not help here: it recorded one sam
 Encryption is now a small part: at 50 MB/s it takes about 0.02 s of the 0.17 to 0.22 s per MB. A faster cipher would
 gain little; fewer system calls and copies per packet are the next thing to look at.
 
-Not measured: speed for a computer behind router mode. These transfers started or ended on the TV itself.
+**A computer behind router mode is much slower than the TV itself:** about 5 to 8 Mbit/s down and 9 to 13 up, with the CPU
+at 100%. `wireguard-go` then uses 0.54 s per MB down, three times as much. The cable is clean (100 Mbit/s, no loss), and
+`netstat -s -p udp` shows packets dropped because the UDP socket's buffer was full. The UI (`backboardd` and `AppleTV`)
+takes 15 to 30% of the CPU all the time.
+
+What was tried or looked at:
+
+- **Priority.** Programs started over SSH inherit `sshd`'s background class (priority 4), and `nice` can't lift it. The
+  launcher now starts the portal as an app, which gives `wireguard-go` priority 31. The speed difference was within noise.
+- **Batched packet calls** (`sendmsg_x`, `recvmsg_x`): this kernel refuses them for UDP.
+- **Connected UDP sockets:** save 2 to 4 microseconds per packet. Not done.
+- **Next, not started:** each packet passes through three goroutines per direction and stops and restarts timers. With one
+  core that is probably mostly overhead. Encrypt and send directly in the TUN reader, decrypt and write directly in the UDP
+  reader (one lock per peer for the replay filter), make `Timer` in `device/timers.go` lazy, and avoid the address
+  allocated for each received packet.
 
 ## Measuring
 

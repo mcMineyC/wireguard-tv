@@ -84,6 +84,8 @@ type routeState struct {
 	ipv6DefaultAdded    bool
 	ipv6DefaultChanged  bool
 	managed             []managedRoute
+	uplinkScoped        *net.Interface // has our second default route, see addUplinkScopedDefault
+	uplinkGateway       net.IP
 }
 
 func startTunnel(binary, iface string) (*tunnelRuntime, error) {
@@ -542,6 +544,10 @@ func (runtime *tunnelRuntime) configureRoutes(plan routePlan) error {
 			return fail(fmt.Errorf("route IPv4 default through WireGuard: %w", err))
 		}
 		state.defaultChanged = true
+		// Only for reaching the Apple TV itself, so the tunnel is fine without it.
+		if err := state.addUplinkScopedDefault(); err != nil {
+			log.Printf("the Apple TV can't be reached over %s from other networks: %v", state.originalDefault.iface, err)
+		}
 	}
 	if defaultIPv6 {
 		network := &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
@@ -760,8 +766,67 @@ func (state *routeState) addIPv6AllowedNetwork(network *net.IPNet) error {
 	return nil
 }
 
+// addUplinkScopedDefault adds a second default route that only counts for traffic already bound to the uplink. With it,
+// answers to connections made to the uplink's own address go back that way, and not into the tunnel. Everything else,
+// including what router mode forwards, keeps using the tunnel.
+func (state *routeState) addUplinkScopedDefault() error {
+	gateway := net.ParseIP(state.originalDefault.gateway).To4()
+	if gateway == nil {
+		return fmt.Errorf("no IPv4 gateway")
+	}
+	uplink, err := net.InterfaceByName(state.originalDefault.iface)
+	if err != nil {
+		return err
+	}
+	err = setScopedDefault(syscall.RTM_ADD, uplink, gateway)
+	if err == syscall.EEXIST { // the system's own, which stays
+		return nil
+	}
+	if err == nil {
+		state.uplinkScoped, state.uplinkGateway = uplink, gateway
+	}
+	return err
+}
+
+// The route command of iOS 8 has no -ifscope.
+func setScopedDefault(action int, iface *net.Interface, gateway net.IP) error {
+	raw, err := scopedDefaultMessage(action, iface.Index, gateway).Marshal()
+	if err != nil {
+		return err
+	}
+	fd, err := syscall.Socket(syscall.AF_ROUTE, syscall.SOCK_RAW, syscall.AF_UNSPEC)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	_, err = syscall.Write(fd, raw)
+	return err
+}
+
+func scopedDefaultMessage(action, ifaceIndex int, gateway net.IP) *route.RouteMessage {
+	const rtfIfscope = 0x1000000
+	var address [4]byte
+	copy(address[:], gateway.To4())
+	return &route.RouteMessage{
+		Version: syscall.RTM_VERSION,
+		Type:    action,
+		Flags:   syscall.RTF_UP | syscall.RTF_GATEWAY | syscall.RTF_STATIC | rtfIfscope,
+		Index:   ifaceIndex,
+		ID:      uintptr(os.Getpid()),
+		Seq:     int(atomic.AddInt32(&routeMessageSequence, 1)),
+		Addrs:   []route.Addr{&route.Inet4Addr{}, &route.Inet4Addr{IP: address}, &route.Inet4Addr{}},
+	}
+}
+
 func (state *routeState) cleanup() error {
 	var failures []string
+	if state.uplinkScoped != nil {
+		// It is already gone when the interface lost its address.
+		if err := setScopedDefault(syscall.RTM_DELETE, state.uplinkScoped, state.uplinkGateway); err != nil && err != syscall.ESRCH {
+			failures = append(failures, fmt.Sprintf("remove %s default route: %v", state.uplinkScoped.Name, err))
+		}
+		state.uplinkScoped = nil
+	}
 	if state.defaultChanged {
 		// When Wi-Fi drops or rejoins, the system replaces the route itself. The old one would break that.
 		if current, err := getRoute("default"); err == nil && current.iface != state.iface {

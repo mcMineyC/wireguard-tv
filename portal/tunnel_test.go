@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/binary"
 	"io/ioutil"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -217,5 +220,21 @@ func TestDefaultRouteWithoutGatewayIsNoUplink(t *testing.T) {
 		if got := parseRouteInfo(output).isUplink(); got != want {
 			t.Errorf("isUplink(%q) = %v", output, got)
 		}
+	}
+}
+
+func TestScopedDefaultMessageIsOnlyForTheUplink(t *testing.T) {
+	raw, err := scopedDefaultMessage(syscall.RTM_ADD, 3, net.ParseIP("192.168.1.1")).Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if index := binary.LittleEndian.Uint16(raw[4:]); index != 3 {
+		t.Errorf("interface index %d", index)
+	}
+	if flags := binary.LittleEndian.Uint32(raw[8:]); flags&0x1000000 == 0 {
+		t.Errorf("flags %#x lack RTF_IFSCOPE: this would replace the tunnel's default route", flags)
+	}
+	if !bytes.Contains(raw, []byte{192, 168, 1, 1}) {
+		t.Error("gateway missing")
 	}
 }
