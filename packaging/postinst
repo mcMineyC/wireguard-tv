@@ -26,4 +26,14 @@ chmod 4755 /usr/local/bin/wg-config-portal-launcher
 /usr/bin/ldid -S /usr/local/bin/wg-config-portal-launcher
 /usr/bin/ldid -S "$APP/WireGuardPairing"
 
+# main-menu icon cache; restart the UI so it loads the app
+KEY=com.wireguardtv.appliance.pairing
+M=/var/mobile/Library/Caches/AppleTV/MainMenu
+mkdir -p "$M"
+cp "$APP/AppIcon.png" "$M/$KEY@720.png"
+cp "$APP/AppIcon.png" "$M/$KEY@1080.png"
+chown -R mobile:mobile "$M"
+rm -f /var/mobile/Library/Caches/WireGuardPairing.boot
+killall AppleTV 2>/dev/null || true
+
 exit 0
