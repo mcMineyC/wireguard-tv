@@ -1,0 +1,6 @@
+#!/bin/sh
+# Removing: stop the portal, which also stops the tunnel and restores the routes.
+if [ "$1" = remove ]; then
+    killall wg-config-portal 2>/dev/null && sleep 2
+fi
+exit 0

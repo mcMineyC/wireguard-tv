@@ -1,51 +1,33 @@
-# WireGuard Setup BackRow appliance
+# WireGuard TV appliance
 
-This is a separate Apple TV 3 `.frappliance` for pairing a phone with the
-WireGuard config portal. It has no Jellyfin API, account, or model dependency.
-The appliance is named “WireGuard TV” and includes a bundled home-screen icon
-and localized display name. Its icon uses only the official WireGuard snake
-mark, without wordmark text, on a red background; the app UI uses a red theme.
-The screen fetches the portal's current pairing QR from
-`http://127.0.0.1:8766/pairing.png`. With no verified connection it shows the
-pairing portal; after a WireGuard handshake it shows peer received/transmitted
-byte counters, a stop-tunnel button, a router-mode switch, and a
-delete-configuration button. Stop
-clears the active WireGuard tunnel while retaining the saved config; delete
-removes the saved config and returns to pairing. Left/Right selects an
-information-page action and Select activates it. A handshake timeout displays
-a failure dialog. WireGuard-go's UAPI reports bytes, not per-peer packet
-counts. Select, Left, or Right refreshes the QR while on the portal; if the
-portal is not running yet, the screen shows a retry message.
+The Apple TV 3 app for the WireGuard config portal, built with [FRKit](https://github.com/mcMineyC/FRKit)
+(the submodule in `../FRKit`).
 
-The phone must be on the same Wi-Fi network. Scan the QR with its camera, open
-the pairing page, and upload the WireGuard configuration from the phone. The
-appliance starts the local portal on first open when its status endpoint is
-unavailable. The installer deploys a fixed-command root launcher because
-creating the tunnel requires root; the launcher accepts no caller-supplied
-arguments or environment.
+The app polls the portal's loopback API (`http://127.0.0.1:8766/state`) and shows what fits the state:
 
-## Build
+- **No configuration, or a failed attempt:** the pairing QR code. Scan it with a phone on the same Wi-Fi network and
+  upload the WireGuard configuration. A handshake timeout shows a dialog.
+- **Connected:** Stop Tunnel, Restart Connection, Router Mode, DHCP Server (only in router mode), Delete
+  Configuration, and the bytes received and sent per peer. WireGuard-go's UAPI reports bytes, not packets.
+- **Stopped:** Start Tunnel and Delete Configuration. Stopping keeps the saved configuration.
 
-Requires the copied Apple TV iOS 9.3 SDK at `../vendor/iPhoneOS9.3.sdk`,
-Xcode command-line tools, and `ldid`. From this directory:
+Up and Down move, Select activates, Menu returns to the main menu. The app starts the portal when it isn't running,
+through a setuid launcher that accepts no arguments or environment, because creating the tunnel requires root.
+
+## Build and install
+
+Needs the Xcode Command Line Tools and `ldid` (`brew install ldid`). The first build fetches the iOS 9.3 SDK.
 
 ```sh
-make
+make                        # build/WireGuardPairing.frappliance
+make install IP=<apple tv>  # only the app; ../build-install-app.sh installs the portal and wireguard-go too
+make log IP=<apple tv>
 ```
 
-The result is `build/WireGuardPairing.frappliance`, compiled for armv7 with an
-iOS 8.0 minimum and ad-hoc signed. All source, BackRow declarations, and SDK required to build this appliance live
-in this workspace; it has no JellyfinTV runtime or source dependency.
+## Source
 
-## Install
-
-After reviewing the build, install to the distinct
-`/Applications/AppleTV.app/Appliances/WireGuardPairing.frappliance` location:
-
-```sh
-make install HOST=root@<apple-tv-host>
-```
-
-The script uses the current SSH configuration/credentials and does not store a
-host, password, or device configuration. It replaces only this appliance's
-bundle and restarts the Apple TV UI; it leaves other appliances untouched.
+| File | Contents |
+|---|---|
+| `src/WGAppliance.m` | main-menu entry, start-up, theme, debug commands |
+| `src/WGHome.m` | the screen |
+| `src/WGPortal.m` | the portal's API and launcher |

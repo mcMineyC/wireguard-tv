@@ -35,7 +35,7 @@
 	<key>MinimumOSVersion</key>
 	<string>8.0</string>
 	<key>NSPrincipalClass</key>
-	<string>WGPairAppliance</string>
+	<string>WGAppliance</string>
 	<key>FRApplianceName</key>
 	<string>WireGuard TV</string>
 	<key>FRApplianceIconFile</key>

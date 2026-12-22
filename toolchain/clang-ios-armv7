@@ -2,11 +2,11 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-SDK="${IOS_SDK:-$ROOT/vendor/iPhoneOS9.3.sdk}"
+SDK="${IOS_SDK:-$ROOT/FRKit/vendor/sdk/iPhoneOS9.3.sdk}"
 
 if [ ! -d "$SDK" ]; then
     echo "iPhoneOS SDK not found: $SDK" >&2
-    echo "Set IOS_SDK to an iPhoneOS SDK directory." >&2
+    echo "Run FRKit/tools/setup-sdk.sh, or set IOS_SDK to an iPhoneOS SDK directory." >&2
     exit 1
 fi
 

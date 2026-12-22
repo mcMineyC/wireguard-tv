@@ -26,6 +26,31 @@ func TestIPv4Netmask(t *testing.T) {
 	}
 }
 
+func TestHasIPAddress(t *testing.T) {
+	tests := []struct {
+		name string
+		ip   net.IP
+		want bool
+	}{
+		{name: "IPv4", ip: net.ParseIP("10.0.0.1"), want: true},
+		{name: "IPv6", ip: net.ParseIP("2001:db8::1"), want: true},
+		{name: "unspecified IPv4", ip: net.IPv4zero},
+		{name: "unspecified IPv6", ip: net.IPv6zero},
+		{name: "invalid"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			addresses := []net.Addr(nil)
+			if test.ip != nil {
+				addresses = []net.Addr{&net.IPNet{IP: test.ip}}
+			}
+			if got := hasIPAddress(addresses); got != test.want {
+				t.Fatalf("hasIPAddress() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestBuildRoutePlanFollowsAllowedIPs(t *testing.T) {
 	key := "ERERERERERERERERERERERERERERERERERERERERERE="
 	cfg, err := parseConfig([]byte("[Interface]\nPrivateKey=" + key +

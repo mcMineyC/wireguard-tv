@@ -1,3 +1,6 @@
 [submodule "wireguard-go"]
 	path = wireguard-go
 	url = https://github.com/WireGuard/wireguard-go.git
+[submodule "FRKit"]
+	path = FRKit
+	url = https://github.com/mcMineyC/FRKit.git

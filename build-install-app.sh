@@ -9,6 +9,7 @@ if [ -z "$TARGET" ]; then
     exit 2
 fi
 
+sh "$ROOT/FRKit/tools/setup-sdk.sh"
 GO_ROOT="${GO_ROOT:-$ROOT/go-1.14.15}"
 export GO_ROOT
 
@@ -36,4 +37,4 @@ scp_device "$ROOT/dist/wireguard-go-armv7" "$TARGET:/usr/local/bin/wireguard-go"
 ssh_device "$TARGET" \
     'chown root:wheel /usr/local/bin/wireguard-go && chmod 755 /usr/local/bin/wireguard-go && /usr/bin/ldid -S /usr/local/bin/wireguard-go'
 "$ROOT/install-portal.sh" "$TARGET"
-make -C "$ROOT/atv-app" install HOST="$TARGET"
+make -C "$ROOT/atv-app" install IP="${TARGET#*@}"

@@ -11,7 +11,7 @@ other LAN devices while preserving the Apple TV's Wi-Fi default route.
 
 - macOS with Xcode command-line tools and `ldid`
 - Go 1.14.15 (last Go release supporting `darwin/arm`)
-- A locally obtained iPhoneOS 9.3 SDK at `vendor/iPhoneOS9.3.sdk`
+- The iPhoneOS 9.3 SDK, which `FRKit/tools/setup-sdk.sh` fetches into `FRKit/vendor/sdk`
 - A jailbroken Apple TV 3 with `ldid` installed
 
 The SDK is proprietary and intentionally excluded from this repository. Do not
@@ -20,15 +20,15 @@ Go toolchains, build output, configs, keys, and screenshots.
 
 ## Build manually
 
-Clone with the pinned wireguard-go submodule:
+The app is built with [FRKit](https://github.com/mcMineyC/FRKit), a submodule in `FRKit/`. Clone with the submodules:
 
 ```sh
 git clone --recurse-submodules https://github.com/mcMineyC/wireguard-tv.git
 cd wireguard-tv
+FRKit/tools/setup-sdk.sh
 ```
 
-Install Go 1.14.15 locally and set `GO_ROOT` to its installation directory.
-Place the locally obtained SDK at `vendor/iPhoneOS9.3.sdk`. Then build:
+Install Go 1.14.15 locally and set `GO_ROOT` to its installation directory. Then build:
 
 ```sh
 GO_ROOT=/path/to/go-1.14.15 ./build-armv7.sh
@@ -50,18 +50,15 @@ The script builds WireGuard-Go, portal, and app, installs and signs the
 WireGuard-Go binary, then installs the portal and app over SSH. `GO_ROOT` is
 optional when Go 1.14.15 is at `./go-1.14.15`.
 
-To create a Debian package, stage the build on macOS and package it with
-`dpkg-deb` on a Debian/Ubuntu host:
+To build everything and pack it as `out/WireGuardTV_1.0.0.deb`:
 
 ```sh
-./stage-package.sh 1.0.0
-dpkg-deb --build --root-owner-group dist/package-root \
-  dist/wireguard-tv_1.0.0_iphoneos-arm.deb
+GO_ROOT=/path/to/go-1.14.15 packaging/build-deb.sh 1.0.0
 ```
 
-Install on the Apple TV with its package manager or `dpkg -i`. Package
-dependencies install `dnsmasq` (for the optional DHCP server) and `ldid`
-(required to sign binaries on-device). The `.deb` installs the app, portal,
+Install on the Apple TV with its package manager or `dpkg -i`. The package
+needs `ldid`, which signs the binaries on the device. The optional DHCP server also needs `dnsmasq`; install that
+separately if a package source has it. The `.deb` installs the app, portal,
 launcher, WireGuard-Go, and web assets.
 
 ## Router mode
@@ -95,11 +92,9 @@ route; without it, replies will not reach the client.
 
 ## CI releases
 
-Tag pushes matching `v*` build and publish a `.deb` GitHub release. The build
-job requires a **self-hosted macOS runner** labeled `wireguardtv-sdk`, with
-Xcode command-line tools, `ldid`, the ignored `vendor/iPhoneOS9.3.sdk`, and
-permission to run workflows for this repository. This avoids publishing or
-uploading Apple's SDK. GitHub-hosted runners do not include the old armv7 SDK.
+Pushing a version tag runs `.github/workflows/release.yml` on a GitHub-hosted macOS runner. It tests the portal, builds
+the `.deb` and attaches it to a GitHub release. A suffix (`v1.0.0-beta1`) makes it a prerelease. The SDK is fetched
+during the build and is not published.
 
 ```sh
 git tag v1.0.0

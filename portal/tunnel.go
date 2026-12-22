@@ -20,6 +20,8 @@ import (
 )
 
 const handshakeTimeout = 30 * time.Second
+const gatewayInterfaceAddressTimeout = 10 * time.Second
+const vpnGatewayScriptPath = "/usr/local/bin/vpn-gateway.sh"
 
 type tunnelRuntime struct {
 	iface                string
@@ -175,6 +177,14 @@ func (runtime *tunnelRuntime) Apply(cfg *tunnelConfig) error {
 	}
 	runtime.config = cfg
 	if err := configureAddresses(runtime.iface, cfg); err != nil {
+		cleanupErr := runtime.clearAppliedConfigLocked()
+		runtime.mu.Unlock()
+		if cleanupErr != nil {
+			return fmt.Errorf("%v; rollback failed: %w", err, cleanupErr)
+		}
+		return err
+	}
+	if err := runVPNGatewayScriptWhenAddressed(runtime.iface, len(cfg.addresses) > 0); err != nil {
 		cleanupErr := runtime.clearAppliedConfigLocked()
 		runtime.mu.Unlock()
 		if cleanupErr != nil {
@@ -1103,6 +1113,64 @@ func configureAddresses(iface string, cfg *tunnelConfig) error {
 		}
 	}
 	return nil
+}
+
+func runVPNGatewayScriptWhenAddressed(ifaceName string, addressConfigured bool) error {
+	if ifaceName != "utun0" {
+		return nil
+	}
+	deadline := time.Now().Add(gatewayInterfaceAddressTimeout)
+	for {
+		iface, err := net.InterfaceByName(ifaceName)
+		if err == nil {
+			addrs, err := iface.Addrs()
+			if err != nil {
+				return fmt.Errorf("read %s addresses: %w", ifaceName, err)
+			}
+			if hasIPAddress(addrs) {
+				command := exec.Command("sh", vpnGatewayScriptPath)
+				command.Stdout = log.Writer()
+				command.Stderr = log.Writer()
+				if err := command.Run(); err != nil {
+					log.Printf("run %s: %v", vpnGatewayScriptPath, err)
+				}
+				return nil
+			}
+		}
+		if !addressConfigured || !time.Now().Before(deadline) {
+			if addressConfigured {
+				return fmt.Errorf("timed out waiting for %s to have an IP address", ifaceName)
+			}
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func hasIPAddress(addrs []net.Addr) bool {
+	for _, address := range addrs {
+		switch value := address.(type) {
+		case *net.IPNet:
+			if isAssignedIPAddress(value.IP) {
+				return true
+			}
+		case *net.IPAddr:
+			if isAssignedIPAddress(value.IP) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isAssignedIPAddress(ip net.IP) bool {
+	if ip4 := ip.To4(); ip4 != nil {
+		return !ip4.Equal(net.IPv4zero)
+	}
+	if ip6 := ip.To16(); ip6 != nil {
+		return !ip6.Equal(net.IPv6zero)
+	}
+	return false
 }
 
 func removeAddresses(iface string, cfg *tunnelConfig) error {
