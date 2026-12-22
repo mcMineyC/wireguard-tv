@@ -10,15 +10,9 @@ successful handshake does the server store the exact body atomically with
 mode `0600`. A temporary 1-second WireGuard keepalive initiates the handshake;
 each peer's configured interval is restored immediately after verification.
 No ping is used. Routes are derived from peer `AllowedIPs`; WireGuard endpoint
-routes stay on the physical interface. In router mode, the Apple TV's Wi-Fi
-default route stays in place and only explicit non-default `AllowedIPs`
-prefixes are routed through WireGuard. Connected Wi-Fi/Ethernet networks keep
+routes stay on the physical interface. Connected Wi-Fi/Ethernet networks keep
 their direct routes. Routes are restored when the tunnel stops or a new config
 replaces the active one.
-After `utun0` receives an IP address, the portal runs
-`/usr/local/bin/vpn-gateway.sh` once for that config apply. Install supplies
-that script and `/etc/pf.vpn.conf` if those files do not already exist. The PF
-rules use `en0` and `en1` by default; adjust them to match device interfaces.
 Portal shutdown on interrupt, `SIGTERM`, `SIGHUP`, or `SIGQUIT` runs tunnel
 cleanup before exit, restoring managed routes and stopping `wireguard-go`.
 `SIGKILL` and power loss cannot run process cleanup.
@@ -36,27 +30,8 @@ config and verifies a fresh handshake. **Restart connection** resets managed
 routes and reapplies saved config without restarting the portal. On launch,
 the portal reports `connecting` before serving status when a cached config is
 being resumed, so the app checks tunnel state before showing the sign-in page.
-The information page's router-mode switch is off by default. When enabled it
-sets `net.inet.ip.forwarding=1` and restores the previous value when disabled,
-the tunnel stops, the config is deleted, or the portal exits. It does not add
-NAT. Client static routes should target only specific non-default prefixes
-listed in WireGuard `AllowedIPs`; do not use the Apple TV as a default gateway.
-The far-side peer needs a return route/`AllowedIPs` entry for those clients'
-LAN subnet.
-
-An optional DHCP server switch appears only while router mode is enabled. It
-starts separately installed `/usr/sbin/dnsmasq` on the explicitly selected
-interface from
-`/var/mobile/Library/Preferences/WireGuardTV/dhcp-interface`. That wired
-interface must already have static address `10.77.0.1/24`; leases use
-`10.77.0.100`–`10.77.0.199`. The server offers neither a default gateway nor
-DNS. Add client static routes only for specific WireGuard `AllowedIPs`
-prefixes via `10.77.0.1`; other traffic is not sent through the Apple TV. The
-Apple TV's upstream Wi-Fi DHCP client remains managed by iOS. This provides
-routed Wi-Fi-to-Ethernet service, not a transparent bridge, NAT, or general
-Internet gateway. Keep DHCP off unless the Ethernet segment is isolated from
-other DHCP servers. See the repository's `HANDOFF.md` for manual
-configuration and limitations.
+Router mode and its DHCP server are described in the repository's `README.md`
+and `HANDOFF.md`.
 
 The server makes a fresh pairing token at startup; QR URLs put that token in
 the URL fragment. The page reads the fragment in the browser, then sends the
@@ -123,5 +98,5 @@ cmp /path/to/your/wireguard.conf /tmp/wireguard-upload-test.conf
 Or open `http://127.0.0.1:8765/` in a browser and upload the file or choose an
 image of a WireGuard config QR. The file input may open the phone camera. With
 `-no-tunnel`, this local test only checks raw file transfer; device mode applies
-the config. `DNS` is accepted but not applied; command hooks are rejected.
+the config. `DNS` is not applied to the Apple TV, only offered to router-mode clients; command hooks are rejected.
 Never use a real private key on an untrusted network.

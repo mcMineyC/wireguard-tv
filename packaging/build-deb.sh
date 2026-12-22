@@ -32,7 +32,9 @@ cp atv-app/Resources/AppIcon.png "$A/$KEY@1080p.png"
 cp dist/wireguard-go-armv7 "$BIN/wireguard-go"
 cp dist/wg-config-portal-armv7 "$BIN/wg-config-portal"
 cp dist/wg-config-portal-launcher "$BIN/"           # postinst makes it setuid root
-cp packaging/vpn-gateway.sh "$BIN/"
+cp dist/wg-share-helper packaging/vpn-gateway.sh "$BIN/"
+cp toolchain/wg-share-helper.entitlements "$S/usr/local/share/wg-config-portal-helper.entitlements"
+cp neon/chachapoly/LICENSE "$S/usr/local/share/wg-config-portal-openssl-license.txt"   # for the NEON code in wireguard-go
 cp packaging/pf.vpn.conf "$S/etc/"
 cp -R portal/web/. "$S/usr/local/share/wg-config-portal/"
 

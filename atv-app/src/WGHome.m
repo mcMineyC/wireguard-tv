@@ -204,12 +204,13 @@ static const NSInteger kPollsUntilUnavailable = 5;
     NSDictionary *changes = on ? @{@"router_enabled": @YES} : @{@"router_enabled": @NO, @"dhcp_enabled": @NO, @"dhcp_error": @""};
     [self wgSend:@"POST" path:@"/router" body:@{@"enabled": @(on)} expect:200 failTitle:@"Router Mode Unavailable"
         fallback:@"Router mode could not be changed. Try again." then:changes];
+    // The DHCP server starts with router mode; the next poll shows it.
 }
 
 - (void)wgToggleDHCP {
     BOOL on = ![self wgFlag:@"dhcp_enabled"];
     [self wgSend:@"POST" path:@"/dhcp" body:@{@"enabled": @(on)} expect:200 failTitle:@"DHCP Server Unavailable"
-        fallback:@"Check the Ethernet interface setup and the dnsmasq installation." then:@{@"dhcp_enabled": @(on), @"dhcp_error": @""}];
+        fallback:@"The DHCP server could not be changed. Try again." then:@{@"dhcp_enabled": @(on), @"dhcp_error": @""}];
 }
 
 - (void)wgConfirmDelete {
@@ -261,25 +262,40 @@ static FRKListItem *WGInfo(NSString *title, NSString *value) {
 
     FRKListItem *delete = [[FRKListItem key:@"delete" title:@"Delete Configuration" value:nil action:^{ [weak wgConfirmDelete]; }] withChevron];
     // Start and Stop share a key, so the focus stays on the row when one replaces the other.
-    if ([status isEqualToString:@"stopped"])
-        return @[[FRKListItem header:@"Tunnel" value:@"Stopped"],
-                 [FRKListItem key:@"tunnel" title:@"Start Tunnel" value:nil action:^{ [weak wgStart]; }],
-                 [FRKListItem header:@"Configuration" value:nil], delete];
-    if (![status isEqualToString:@"connected"])
-        return @[[FRKListItem header:@"Tunnel" value:@"Connecting"], [FRKListItem note:@"Waiting for the handshake…"]];
+    BOOL router = [self wgFlag:@"router_enabled"];
+    FRKListItem *routerRow = [FRKListItem key:@"router" title:@"Router Mode" value:router ? @"On" : @"Off" action:^{ [weak wgToggleRouter]; }];
+    NSString *lastError = FRKString(_state[@"error"]);
+    FRKListItem *errorRow = lastError.length ? [[FRKListItem key:@"lasterror" title:@"Last Attempt" value:@"Failed"
+        action:^{ [weak wgAlert:@"Connection Failed" message:lastError]; }] withChevron] : nil;
+    if ([status isEqualToString:@"stopped"]) {
+        NSMutableArray *rows = [NSMutableArray arrayWithObjects:
+            [FRKListItem header:@"Tunnel" value:@"Stopped"],
+            [FRKListItem key:@"tunnel" title:@"Start Tunnel" value:nil action:^{ [weak wgStart]; }], nil];
+        if (errorRow) [rows addObject:errorRow];
+        [rows addObjectsFromArray:@[[FRKListItem header:@"Router" value:nil], routerRow,
+                                    [FRKListItem header:@"Configuration" value:nil], delete]];
+        return rows;
+    }
+    if (![status isEqualToString:@"connected"]) {
+        NSMutableArray *rows = [NSMutableArray arrayWithObjects:
+            [FRKListItem header:@"Tunnel" value:@"Connecting"], [FRKListItem note:@"Waiting for the handshake…"], nil];
+        // Router mode tries until it works, so it needs a way out.
+        if (router) [rows addObject:[FRKListItem key:@"tunnel" title:@"Stop Tunnel" value:nil action:^{ [weak wgStop]; }]];
+        if (errorRow) [rows addObject:errorRow];
+        return rows;
+    }
 
     NSMutableArray *rows = [NSMutableArray arrayWithObjects:
         [FRKListItem header:@"Tunnel" value:@"Connected"],
         [FRKListItem key:@"tunnel" title:@"Stop Tunnel" value:nil action:^{ [weak wgStop]; }],
         [FRKListItem key:@"restart" title:@"Restart Connection" value:nil action:^{ [weak wgRestart]; }], nil];
 
-    BOOL router = [self wgFlag:@"router_enabled"];
     [rows addObject:[FRKListItem header:@"Router" value:nil]];
-    [rows addObject:[FRKListItem key:@"router" title:@"Router Mode" value:router ? @"On" : @"Off" action:^{ [weak wgToggleRouter]; }]];
-    NSString *dhcpError = FRKString(_state[@"dhcp_error"]), *interface = FRKString(_state[@"dhcp_interface"]);
+    [rows addObject:routerRow];
+    NSString *dhcpError = FRKString(_state[@"dhcp_error"]);
     if (router) {
-        NSString *value = dhcpError.length ? @"Error" : [self wgFlag:@"dhcp_enabled"] ? @"On" : @"Off";
-        if (interface.length) value = [value stringByAppendingFormat:@" (%@)", interface];
+        NSString *value = dhcpError.length ? @"Error" : ![self wgFlag:@"dhcp_enabled"] ? @"Off"
+            : [self wgFlag:@"dhcp_active"] ? @"On" : @"No Cable";
         [rows addObject:[FRKListItem key:@"dhcp" title:@"DHCP Server" value:value action:^{ [weak wgToggleDHCP]; }]];
     }
     if (dhcpError.length)

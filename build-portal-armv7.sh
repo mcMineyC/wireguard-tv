@@ -29,4 +29,8 @@ CC="$ROOT/toolchain/clang-ios-armv7" \
 "$ROOT/toolchain/clang-ios-armv7" -Os -Wall -Wextra \
     "$ROOT/toolchain/wg-config-portal-launcher.c" -o "$LAUNCHER"
 
-echo "Built $OUTPUT and $LAUNCHER"
+HELPER="$ROOT/dist/wg-share-helper"
+"$ROOT/toolchain/clang-ios-armv7" -Os -Wall -Wextra -framework CoreFoundation \
+    "$ROOT/toolchain/wg-share-helper.c" -o "$HELPER"
+
+echo "Built $OUTPUT, $LAUNCHER and $HELPER"

@@ -1,6 +1,7 @@
 #!/bin/sh
 # The saved WireGuard configuration in /var/mobile/Library/Preferences/WireGuardTV stays.
 [ "$1" = remove ] || exit 0
+rm -f /var/mobile/Library/Preferences/WireGuardTV-router          # router mode is off without the app
 rm -f /var/mobile/Library/Caches/AppleTV/MainMenu/com.wireguardtv.appliance.pairing@*.png
 killall AppleTV 2>/dev/null
 exit 0

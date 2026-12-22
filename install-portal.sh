@@ -26,8 +26,24 @@ scp -O -oHostKeyAlgorithms=+ssh-rsa \
     "$ROOT/dist/wg-config-portal-launcher" "$TARGET:/usr/local/bin/wg-config-portal-launcher"
 scp -O -r -oHostKeyAlgorithms=+ssh-rsa \
     "$ROOT/portal/web/." "$TARGET:/usr/local/share/wg-config-portal/"
-ssh -oHostKeyAlgorithms=+ssh-rsa "$TARGET" \
-    'if [ ! -e /etc/pf.vpn.conf ]; then cp /tmp/wg-tv-pf.vpn.conf /etc/pf.vpn.conf && chmod 644 /etc/pf.vpn.conf; fi && if [ ! -e /usr/local/bin/vpn-gateway.sh ]; then cp /tmp/wg-tv-vpn-gateway.sh /usr/local/bin/vpn-gateway.sh; fi && rm -f /tmp/wg-tv-pf.vpn.conf /tmp/wg-tv-vpn-gateway.sh && chown root:wheel /usr/local/bin/wg-config-portal /usr/local/bin/wg-config-portal-launcher /usr/local/bin/vpn-gateway.sh && chmod 755 /usr/local/bin/wg-config-portal /usr/local/bin/vpn-gateway.sh && /usr/bin/ldid -S /usr/local/bin/wg-config-portal && /usr/bin/ldid -S /usr/local/bin/wg-config-portal-launcher && chmod 4755 /usr/local/bin/wg-config-portal-launcher'
+scp -O -oHostKeyAlgorithms=+ssh-rsa \
+    "$ROOT/dist/wg-share-helper" "$TARGET:/usr/local/bin/wg-share-helper"
+scp -O -oHostKeyAlgorithms=+ssh-rsa \
+    "$ROOT/toolchain/wg-share-helper.entitlements" "$TARGET:/usr/local/share/wg-config-portal-helper.entitlements"
+# A changed /etc/pf.vpn.conf is kept as pf.vpn.conf.old.
+ssh -oHostKeyAlgorithms=+ssh-rsa "$TARGET" 'set -e
+if [ -e /etc/pf.vpn.conf ] && ! cmp -s /tmp/wg-tv-pf.vpn.conf /etc/pf.vpn.conf; then mv /etc/pf.vpn.conf /etc/pf.vpn.conf.old; fi
+cp /tmp/wg-tv-pf.vpn.conf /etc/pf.vpn.conf
+cp /tmp/wg-tv-vpn-gateway.sh /usr/local/bin/vpn-gateway.sh
+rm -f /tmp/wg-tv-pf.vpn.conf /tmp/wg-tv-vpn-gateway.sh
+cd /usr/local/bin
+chown root:wheel wg-config-portal wg-config-portal-launcher wg-share-helper vpn-gateway.sh /etc/pf.vpn.conf
+chmod 644 /etc/pf.vpn.conf
+chmod 755 wg-config-portal wg-share-helper vpn-gateway.sh
+/usr/bin/ldid -S wg-config-portal
+/usr/bin/ldid -S wg-config-portal-launcher
+/usr/bin/ldid -S/usr/local/share/wg-config-portal-helper.entitlements wg-share-helper
+chmod 4755 wg-config-portal-launcher'
 
 echo "Installed portal and app launcher. Opening the Apple TV appliance starts the portal."
 echo "Manual start remains available with:"

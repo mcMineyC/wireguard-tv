@@ -1,104 +1,97 @@
 package main
 
 import (
-	"bytes"
 	"io/ioutil"
-	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
-func TestReadDHCPInterfaceValidatesName(t *testing.T) {
-	dir, err := ioutil.TempDir("", "wg-dhcp-test-")
+func testDHCPMode(t *testing.T, script string) (*dhcpMode, *int32) {
+	t.Helper()
+	dir, err := ioutil.TempDir("", "wg-dhcp-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "interface")
-	if err := ioutil.WriteFile(path, []byte(" en1 \n"), 0600); err != nil {
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	binary := filepath.Join(dir, "bootpd")
+	if err := ioutil.WriteFile(binary, []byte("#!/bin/sh\n"+script+"\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	iface, err := readDHCPInterface(path)
-	if err != nil || iface != "en1" {
-		t.Fatalf("readDHCPInterface() = %q, %v; want en1", iface, err)
+	cable := new(int32)
+	dhcp := newDHCPMode(binary, filepath.Join(dir, "etc", "bootpd.plist"), func() []string { return []string{"10.1.1.1", "10.1.1.2"} })
+	dhcp.hasAddress = func() bool { return atomic.LoadInt32(cable) == 1 }
+	return dhcp, cable
+}
+
+func waitFor(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	for i := 0; i < 400; i++ {
+		if condition() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if err := ioutil.WriteFile(path, []byte("en1;dhcp-range=0.0.0.0\n"), 0600); err != nil {
+	t.Fatal("timed out: " + what)
+}
+
+func TestDHCPServerFollowsTheCable(t *testing.T) {
+	dhcp, cable := testDHCPMode(t, "exec sleep 60")
+	if err := dhcp.SetEnabled(true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readDHCPInterface(path); err == nil {
-		t.Fatal("accepted invalid interface name")
+	if !dhcp.Enabled() || dhcp.Active() {
+		t.Fatalf("without a cable: enabled=%v active=%v", dhcp.Enabled(), dhcp.Active())
 	}
-}
-
-func TestValidateDHCPAddressesRequiresDedicatedSubnet(t *testing.T) {
-	valid := &net.IPNet{IP: net.IPv4(10, 77, 0, 1), Mask: net.CIDRMask(24, 32)}
-	if err := validateDHCPAddresses([]net.Addr{valid}); err != nil {
-		t.Fatalf("valid DHCP address rejected: %v", err)
+	config, err := ioutil.ReadFile(dhcp.configPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	invalid := &net.IPNet{IP: net.IPv4(192, 168, 1, 2), Mask: net.CIDRMask(24, 32)}
-	if err := validateDHCPAddresses([]net.Addr{invalid}); err == nil {
-		t.Fatal("accepted address outside dedicated DHCP subnet")
-	}
-}
-
-func TestDHCPServerConfigUsesDedicatedPoolWithoutDefaultGateway(t *testing.T) {
-	config := dhcpServerConfig("en1", "/var/run/dnsmasq.leases")
-	for _, line := range []string{
-		"port=0",
-		"interface=en1",
-		"dhcp-range=10.77.0.100,10.77.0.199,255.255.255.0,12h",
-		"dhcp-option=3",
-		"dhcp-option=6",
-		"dhcp-leasefile=/var/run/dnsmasq.leases",
+	for _, want := range []string{
+		"<key>dhcp_enabled</key><array><string>en0</string></array>",
+		"<key>dhcp_router</key><string>10.77.0.1</string>",
+		"<string>10.1.1.1</string><string>10.1.1.2</string>",
 	} {
-		if !bytes.Contains([]byte(config), []byte(line)) {
-			t.Errorf("DHCP config missing %q:\n%s", line, config)
+		if !strings.Contains(string(config), want) {
+			t.Errorf("config lacks %s", want)
 		}
 	}
-	if bytes.Contains([]byte(config), []byte("option:router")) {
-		t.Fatalf("DHCP config advertises a default gateway:\n%s", config)
-	}
-}
-
-func TestDHCPServerStopReapsProcessAndRemovesConfig(t *testing.T) {
-	dir, err := ioutil.TempDir("", "wg-dhcp-stop-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	configPath := filepath.Join(dir, "dnsmasq.conf")
-	if err := ioutil.WriteFile(configPath, []byte("config"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	sleep, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(sleep, "30")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan struct{})
-	dhcp := &dhcpMode{
-		configPath: configPath,
-		enabled:    true,
-		iface:      "en1",
-		cmd:        cmd,
-		done:       done,
-	}
-	go dhcp.waitForExit(cmd, done)
+	atomic.StoreInt32(cable, 1)
+	waitFor(t, "start with the cable", dhcp.Active)
+	atomic.StoreInt32(cable, 0)
+	waitFor(t, "stop without the cable", func() bool { return !dhcp.Active() })
 	if err := dhcp.SetEnabled(false); err != nil {
 		t.Fatal(err)
 	}
-	if dhcp.Enabled() {
-		t.Fatal("DHCP server remained enabled after stop")
+	if _, err := os.Stat(dhcp.configPath); !os.IsNotExist(err) || dhcp.Enabled() {
+		t.Fatalf("after off: config error=%v enabled=%v", err, dhcp.Enabled())
 	}
-	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
-		t.Fatalf("DHCP config remains after stop: %v", err)
+}
+
+func TestDHCPServerReportsAnExit(t *testing.T) {
+	dhcp, cable := testDHCPMode(t, "exit 3")
+	atomic.StoreInt32(cable, 1)
+	if err := dhcp.SetEnabled(true); err != nil {
+		t.Fatal(err)
 	}
-	if cmd.ProcessState == nil {
-		t.Fatal("DHCP process was not reaped")
+	waitFor(t, "error", func() bool { return strings.Contains(dhcp.Error(), "exit status 3") })
+	if err := dhcp.SetEnabled(false); err != nil || dhcp.Error() != "" {
+		t.Fatalf("off: %v, error %q", err, dhcp.Error())
+	}
+}
+
+func TestDHCPServerLeavesAForeignConfigAlone(t *testing.T) {
+	dhcp, _ := testDHCPMode(t, "exit 0")
+	if err := saveConfig(dhcp.configPath, []byte("<plist/>")); err != nil {
+		t.Fatal(err)
+	}
+	if err := dhcp.SetEnabled(true); err == nil || dhcp.Enabled() {
+		t.Fatal("overwrote a config that is not ours")
+	}
+	if data, _ := ioutil.ReadFile(dhcp.configPath); string(data) != "<plist/>" {
+		t.Fatalf("config = %q", data)
 	}
 }

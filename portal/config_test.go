@@ -77,3 +77,27 @@ func TestHandshakeUAPIAddsTemporaryKeepaliveWithoutChangingConfig(t *testing.T) 
 		t.Fatal("temporary handshake keepalive changed configured settings")
 	}
 }
+
+func TestParseConfigCollectsIPv4DNSServers(t *testing.T) {
+	key := "ERERERERERERERERERERERERERERERERERERERERERE="
+	cfg, err := parseConfig([]byte("[Interface]\nPrivateKey=" + key + "\nDNS = 10.0.0.1, home.lan, fd00::1\nDNS=10.0.0.2\n[Peer]\nPublicKey=" + key + "\nAllowedIPs=0.0.0.0/0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.dns) != 2 || cfg.dns[0] != "10.0.0.1" || cfg.dns[1] != "10.0.0.2" {
+		t.Fatalf("dns = %v", cfg.dns)
+	}
+}
+
+func TestParseConfigCapsMTU(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	for given, want := range map[string]int{"1420": 1420, "1668": 1668, "9000": 1668} {
+		cfg, err := parseConfig([]byte("[Interface]\nPrivateKey=" + key + "\nMTU=" + given + "\n[Peer]\nPublicKey=" + key + "\nAllowedIPs=0.0.0.0/0\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.mtu != want {
+			t.Errorf("MTU %s became %d, want %d", given, cfg.mtu, want)
+		}
+	}
+}

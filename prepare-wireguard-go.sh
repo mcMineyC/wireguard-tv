@@ -4,10 +4,10 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 WIREGUARD_DIR="$ROOT/wireguard-go"
 EXPECTED_COMMIT="da19db415a588e72fb8b13e5b5aa0b97db7cc30b"
-PATCH="$ROOT/patches/wireguard-go-uapi-socket.patch"
+PATCHES="$ROOT/patches/wireguard-go-uapi-socket.patch $ROOT/patches/wireguard-go-neon.patch"
 
-if [ ! -e "$WIREGUARD_DIR/.git" ] || [ ! -f "$PATCH" ]; then
-    echo "Initialize the wireguard-go submodule and keep the tracked patch available." >&2
+if [ ! -e "$WIREGUARD_DIR/.git" ]; then
+    echo "Initialize the wireguard-go submodule." >&2
     exit 1
 fi
 
@@ -18,11 +18,18 @@ if [ "$ACTUAL_COMMIT" != "$EXPECTED_COMMIT" ]; then
     exit 1
 fi
 
-if git -C "$WIREGUARD_DIR" apply --unidiff-zero --check "$PATCH" 2>/dev/null; then
-    git -C "$WIREGUARD_DIR" apply --unidiff-zero "$PATCH"
-elif git -C "$WIREGUARD_DIR" apply --unidiff-zero --reverse --check "$PATCH" 2>/dev/null; then
-    echo "wireguard-go UAPI patch already applied"
-else
-    echo "wireguard-go has conflicting changes; refusing to apply patch" >&2
-    exit 1
-fi
+for PATCH in $PATCHES; do
+    NAME="$(basename "$PATCH")"
+    if git -C "$WIREGUARD_DIR" apply --unidiff-zero --check "$PATCH" 2>/dev/null; then
+        git -C "$WIREGUARD_DIR" apply --unidiff-zero "$PATCH"
+    elif git -C "$WIREGUARD_DIR" apply --unidiff-zero --reverse --check "$PATCH" 2>/dev/null; then
+        echo "$NAME already applied"
+    else
+        echo "wireguard-go has conflicting changes; refusing to apply $NAME" >&2
+        exit 1
+    fi
+done
+
+# The NEON cipher becomes a package of wireguard-go's module.
+rm -rf "$WIREGUARD_DIR/chachapoly"
+cp -R "$ROOT/neon/chachapoly" "$WIREGUARD_DIR/chachapoly"

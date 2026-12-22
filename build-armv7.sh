@@ -22,6 +22,7 @@ if [ "$ACTUAL_COMMIT" != "$EXPECTED_COMMIT" ]; then
 fi
 
 mkdir -p "$ROOT/dist"
+# The ios tag selects wireguard-go's small, reused packet buffers (1700 bytes) instead of new 64 KB ones.
 cd "$WIREGUARD_DIR"
 GOROOT="$GO_ROOT" \
 PATH="$GO_ROOT/bin:$PATH" \
@@ -32,6 +33,7 @@ CGO_ENABLED=1 \
 CC="$ROOT/toolchain/clang-ios-armv7" \
 "$GO_ROOT/bin/go" build \
     -a \
+    -tags ios \
     -trimpath \
     -ldflags="-linkmode=external -extld=$ROOT/toolchain/clang-ios-armv7" \
     -o "$OUTPUT" .

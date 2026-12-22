@@ -1,54 +1,72 @@
 package main
 
 import (
-	"errors"
+	"bytes"
 	"fmt"
 	"io/ioutil"
-	"log"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
-var (
-	dhcpServerIP  = net.IPv4(10, 77, 0, 1)
-	dhcpMask      = net.IPv4Mask(255, 255, 255, 0)
-	dhcpPoolStart = net.IPv4(10, 77, 0, 100)
-	dhcpPoolEnd   = net.IPv4(10, 77, 0, 199)
+// The address wg-share-helper gives to Ethernet. packaging/pf.vpn.conf has the same network.
+var dhcpServerIP = net.IPv4(10, 77, 0, 1)
+
+const (
+	sharedInterface   = "en0"
+	fallbackDNSServer = "1.1.1.1"
+	// Marks bootpd.plist as ours. A file without it belongs to something else and is left alone.
+	dhcpConfigMarker = "WireGuardTV"
 )
 
 type dhcpController interface {
 	Enabled() bool
+	Active() bool
 	Interface() string
 	Error() string
 	SetEnabled(bool) error
 }
 
+// dhcpMode serves DHCP to the Ethernet clients with bootpd, the server that iOS brings along.
+// bootpd only runs while Ethernet has its address, which is while a cable is connected.
 type dhcpMode struct {
-	mu            sync.Mutex
-	interfaceFile string
-	binary        string
-	configPath    string
-	leasePath     string
-	enabled       bool
-	iface         string
-	lastError     string
-	cmd           *exec.Cmd
-	done          chan struct{}
+	binary     string
+	configPath string
+	dns        func() []string
+	hasAddress func() bool
+
+	opMu      sync.Mutex // one SetEnabled at a time
+	mu        sync.Mutex // the fields below
+	enabled   bool
+	active    bool
+	lastError string
+	stop      chan struct{}
+	done      chan struct{}
 }
 
-func newDHCPMode(interfaceFile, binary, configPath, leasePath string) *dhcpMode {
-	return &dhcpMode{
-		interfaceFile: interfaceFile,
-		binary:        binary,
-		configPath:    configPath,
-		leasePath:     leasePath,
+func newDHCPMode(binary, configPath string, dns func() []string) *dhcpMode {
+	return &dhcpMode{binary: binary, configPath: configPath, dns: dns, hasAddress: sharedInterfaceReady}
+}
+
+func sharedInterfaceReady() bool {
+	iface, err := net.InterfaceByName(sharedInterface)
+	if err != nil {
+		return false
 	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, addr := range addrs {
+		if ipNet, ok := addr.(*net.IPNet); ok && ipNet.IP.Equal(dhcpServerIP) {
+			return true
+		}
+	}
+	return false
 }
 
 func (dhcp *dhcpMode) Enabled() bool {
@@ -57,18 +75,14 @@ func (dhcp *dhcpMode) Enabled() bool {
 	return dhcp.enabled
 }
 
-func (dhcp *dhcpMode) Interface() string {
+// Active reports whether the server is running, not only switched on.
+func (dhcp *dhcpMode) Active() bool {
 	dhcp.mu.Lock()
 	defer dhcp.mu.Unlock()
-	if dhcp.iface != "" {
-		return dhcp.iface
-	}
-	iface, err := readDHCPInterface(dhcp.interfaceFile)
-	if err != nil {
-		return ""
-	}
-	return iface
+	return dhcp.active
 }
+
+func (dhcp *dhcpMode) Interface() string { return sharedInterface }
 
 func (dhcp *dhcpMode) Error() string {
 	dhcp.mu.Lock()
@@ -77,176 +91,142 @@ func (dhcp *dhcpMode) Error() string {
 }
 
 func (dhcp *dhcpMode) SetEnabled(enabled bool) error {
+	dhcp.opMu.Lock()
+	defer dhcp.opMu.Unlock()
+	if enabled == dhcp.Enabled() {
+		return nil
+	}
+	if !enabled {
+		close(dhcp.stop)
+		<-dhcp.done
+		dhcp.set(func() { dhcp.enabled, dhcp.lastError = false, "" })
+		return dhcp.removeConfig()
+	}
+	_, err := os.Stat(dhcp.binary)
+	if err == nil {
+		err = dhcp.writeConfig()
+	}
+	if err != nil {
+		dhcp.set(func() { dhcp.lastError = err.Error() })
+		return err
+	}
+	dhcp.stop = make(chan struct{})
+	dhcp.done = make(chan struct{})
+	dhcp.set(func() { dhcp.enabled, dhcp.lastError = true, "" })
+	go dhcp.run(dhcp.stop, dhcp.done)
+	return nil
+}
+
+func (dhcp *dhcpMode) set(change func()) {
 	dhcp.mu.Lock()
 	defer dhcp.mu.Unlock()
-	if !enabled {
-		if err := dhcp.stopLocked(); err != nil {
-			return err
-		}
-		dhcp.lastError = ""
-		return nil
-	}
-	if dhcp.enabled {
-		return nil
-	}
-
-	ifaceName, err := readDHCPInterface(dhcp.interfaceFile)
-	if err != nil {
-		return err
-	}
-	iface, err := net.InterfaceByName(ifaceName)
-	if err != nil {
-		return fmt.Errorf("find DHCP interface %q: %w", ifaceName, err)
-	}
-	if err := validateDHCPInterface(iface); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dhcp.configPath), 0700); err != nil {
-		return fmt.Errorf("create DHCP server directory: %w", err)
-	}
-	if err := ioutil.WriteFile(dhcp.configPath, []byte(dhcpServerConfig(iface.Name, dhcp.leasePath)), 0600); err != nil {
-		return fmt.Errorf("write DHCP server config: %w", err)
-	}
-	if _, err := os.Stat(dhcp.binary); err != nil {
-		_ = os.Remove(dhcp.configPath)
-		return fmt.Errorf("dnsmasq not found at %s; install dnsmasq to serve DHCP: %w", dhcp.binary, err)
-	}
-
-	cmd := exec.Command(dhcp.binary, "--no-daemon", "--conf-file="+dhcp.configPath)
-	cmd.Stdout = log.Writer()
-	cmd.Stderr = log.Writer()
-	if err := cmd.Start(); err != nil {
-		_ = os.Remove(dhcp.configPath)
-		return fmt.Errorf("start DHCP server: %w", err)
-	}
-	done := make(chan struct{})
-	dhcp.cmd = cmd
-	dhcp.done = done
-	dhcp.iface = iface.Name
-	dhcp.enabled = true
-	dhcp.lastError = ""
-	go dhcp.waitForExit(cmd, done)
-
-	select {
-	case <-done:
-		dhcp.cmd = nil
-		dhcp.done = nil
-		dhcp.iface = ""
-		dhcp.enabled = false
-		dhcp.lastError = "dnsmasq exited during startup; check portal logs"
-		return fmt.Errorf("DHCP server exited during startup; check dnsmasq logs")
-	case <-time.After(250 * time.Millisecond):
-		return nil
-	}
+	change()
 }
 
-func (dhcp *dhcpMode) waitForExit(cmd *exec.Cmd, done chan struct{}) {
-	err := cmd.Wait()
-	close(done)
-	dhcp.mu.Lock()
-	unexpected := false
-	if dhcp.cmd == cmd {
-		dhcp.cmd = nil
-		dhcp.done = nil
-		dhcp.iface = ""
-		dhcp.enabled = false
-		unexpected = true
-		if err != nil {
-			dhcp.lastError = fmt.Sprintf("dnsmasq stopped unexpectedly: %v", err)
-		} else {
-			dhcp.lastError = "dnsmasq stopped unexpectedly"
+// run starts the server when Ethernet gets its address and stops it when the address goes.
+func (dhcp *dhcpMode) run(stop, done chan struct{}) {
+	defer close(done)
+	var serverStop, serverDone chan struct{}
+	stopServer := func() {
+		if serverStop != nil {
+			close(serverStop)
+			<-serverDone
+			serverStop = nil
+			dhcp.set(func() { dhcp.active = false })
 		}
 	}
-	dhcp.mu.Unlock()
-	if unexpected && err != nil {
-		log.Printf("DHCP server exited: %v", err)
-	}
-}
-
-func (dhcp *dhcpMode) stopLocked() error {
-	if dhcp.cmd != nil && dhcp.cmd.Process != nil {
-		cmd, done := dhcp.cmd, dhcp.done
-		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
-			return fmt.Errorf("stop DHCP server: %w", err)
+	defer stopServer()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		ready := dhcp.hasAddress()
+		if !ready {
+			stopServer()
+		} else if serverStop == nil {
+			serverStop, serverDone = make(chan struct{}), make(chan struct{})
+			go func(stop, done chan struct{}) {
+				defer close(done)
+				superviseProcess(stop, dhcp.command, func(err error) {
+					dhcp.set(func() { dhcp.active, dhcp.lastError = false, "DHCP server stopped: "+err.Error() })
+				})
+			}(serverStop, serverDone)
 		}
 		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			if err := cmd.Process.Kill(); err != nil && !errors.Is(err, syscall.ESRCH) {
-				return fmt.Errorf("kill DHCP server: %w", err)
-			}
-			<-done
+		case <-stop:
+			return
+		case <-ticker.C:
 		}
 	}
-	dhcp.cmd = nil
-	dhcp.done = nil
-	dhcp.iface = ""
-	dhcp.enabled = false
+}
+
+func (dhcp *dhcpMode) command() (*exec.Cmd, error) {
+	dhcp.set(func() { dhcp.active, dhcp.lastError = true, "" })
+	// -d keeps it in the foreground; -i binds it to this interface only.
+	return exec.Command(dhcp.binary, "-d", "-i", sharedInterface), nil
+}
+
+func (dhcp *dhcpMode) ownsConfig() (bool, error) {
+	data, err := ioutil.ReadFile(dhcp.configPath)
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return bytes.Contains(data, []byte(dhcpConfigMarker)), nil
+}
+
+func (dhcp *dhcpMode) writeConfig() error {
+	if ours, err := dhcp.ownsConfig(); err != nil {
+		return fmt.Errorf("read DHCP server config: %w", err)
+	} else if !ours {
+		return fmt.Errorf("%s belongs to another DHCP server set-up", dhcp.configPath)
+	}
+	var servers []string
+	if dhcp.dns != nil {
+		servers = dhcp.dns()
+	}
+	if len(servers) == 0 {
+		servers = []string{fallbackDNSServer}
+	}
+	if err := os.MkdirAll(filepath.Dir(dhcp.configPath), 0755); err != nil {
+		return fmt.Errorf("create DHCP server directory: %w", err)
+	}
+	if err := ioutil.WriteFile(dhcp.configPath, []byte(dhcpServerConfig(servers)), 0644); err != nil {
+		return fmt.Errorf("write DHCP server config: %w", err)
+	}
+	return nil
+}
+
+func (dhcp *dhcpMode) removeConfig() error {
+	if ours, err := dhcp.ownsConfig(); err != nil || !ours {
+		return err
+	}
 	if err := os.Remove(dhcp.configPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove DHCP server config: %w", err)
 	}
 	return nil
 }
 
-func readDHCPInterface(path string) (string, error) {
-	data, err := ioutil.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("DHCP server needs an Ethernet interface name in %s: %w", path, err)
-	}
-	iface := strings.TrimSpace(string(data))
-	if iface == "" || strings.ContainsAny(iface, "\r\n\t ") {
-		return "", fmt.Errorf("invalid DHCP interface name in %s", path)
-	}
-	for _, character := range iface {
-		if !((character >= 'a' && character <= 'z') ||
-			(character >= 'A' && character <= 'Z') ||
-			(character >= '0' && character <= '9') ||
-			character == '_' || character == '.' || character == '-') {
-			return "", fmt.Errorf("invalid DHCP interface name %q", iface)
-		}
-	}
-	return iface, nil
-}
-
-func validateDHCPInterface(iface *net.Interface) error {
-	if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 ||
-		strings.HasPrefix(iface.Name, "utun") {
-		return fmt.Errorf("DHCP interface %q must be an up physical interface", iface.Name)
-	}
-	addrs, err := iface.Addrs()
-	if err != nil {
-		return fmt.Errorf("read DHCP interface addresses: %w", err)
-	}
-	if err := validateDHCPAddresses(addrs); err != nil {
-		return fmt.Errorf("DHCP interface %q: %w", iface.Name, err)
-	}
-	return nil
-}
-
-func validateDHCPAddresses(addrs []net.Addr) error {
-	for _, addr := range addrs {
-		ipNet, ok := addr.(*net.IPNet)
-		if !ok || !ipNet.IP.To4().Equal(dhcpServerIP) {
-			continue
-		}
-		ones, bits := ipNet.Mask.Size()
-		if bits == 32 && ones == 24 {
-			return nil
-		}
-	}
-	return fmt.Errorf("must have static address 10.77.0.1/24")
-}
-
-func dhcpServerConfig(iface, leasePath string) string {
-	netmask := net.IP(dhcpMask).String()
-	return fmt.Sprintf(`port=0
-interface=%s
-bind-interfaces
-dhcp-authoritative
-dhcp-range=%s,%s,%s,12h
-dhcp-option=option:subnet-mask,%s
-dhcp-option=3
-dhcp-option=6
-dhcp-leasefile=%s
-`, iface, dhcpPoolStart.String(), dhcpPoolEnd.String(), netmask, netmask, leasePath)
+func dhcpServerConfig(dnsServers []string) string {
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>bootp_enabled</key><false/>
+<key>dhcp_enabled</key><array><string>%s</string></array>
+<key>detect_other_dhcp_server</key><false/>
+<key>reply_threshold_seconds</key><integer>0</integer>
+<key>Subnets</key><array><dict>
+<key>name</key><string>%s</string>
+<key>allocate</key><true/>
+<key>net_address</key><string>10.77.0.0</string>
+<key>net_mask</key><string>255.255.255.0</string>
+<key>net_range</key><array><string>10.77.0.100</string><string>10.77.0.199</string></array>
+<key>lease_min</key><integer>3600</integer>
+<key>lease_max</key><integer>3600</integer>
+<key>dhcp_router</key><string>%s</string>
+<key>dhcp_domain_name_server</key><array><string>%s</string></array>
+</dict></array>
+</dict></plist>
+`, sharedInterface, dhcpConfigMarker, dhcpServerIP, strings.Join(dnsServers, "</string><string>"))
 }

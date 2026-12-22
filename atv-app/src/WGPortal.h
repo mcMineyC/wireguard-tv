@@ -13,3 +13,6 @@ typedef void (^WGPortalDone)(NSData *data, NSInteger status, NSString *message);
 @end
 
 NSString *WGFormatBytes(unsigned long long bytes);
+
+// Router mode: Wi-Fi stays on with a cable connected, and the portal starts with the Apple TV. Call once.
+void WGHoldWiFi(void);

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -45,50 +47,6 @@ func TestRouterModeRestoresPreviousForwardingState(t *testing.T) {
 	}
 }
 
-func TestRouterModeChangesRoutesAroundForwarding(t *testing.T) {
-	dir, err := ioutil.TempDir("", "wg-router-routes-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	value := "0"
-	var calls []string
-	router := &routerMode{
-		statePath: filepath.Join(dir, "router.state"),
-		getForwarding: func() (string, error) {
-			calls = append(calls, "read")
-			return value, nil
-		},
-		setForwarding: func(next string) error {
-			calls = append(calls, "forward:"+next)
-			value = next
-			return nil
-		},
-		setRoutes: func(enabled bool) error {
-			calls = append(calls, "routes:"+map[bool]string{true: "router", false: "normal"}[enabled])
-			return nil
-		},
-	}
-	if err := router.SetEnabled(true); err != nil {
-		t.Fatal(err)
-	}
-	if err := router.SetEnabled(false); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{
-		"routes:router", "read", "forward:1",
-		"forward:0", "routes:normal",
-	}
-	if len(calls) != len(want) {
-		t.Fatalf("router calls = %v, want %v", calls, want)
-	}
-	for i := range want {
-		if calls[i] != want[i] {
-			t.Fatalf("router calls = %v, want %v", calls, want)
-		}
-	}
-}
-
 func TestRouterModeRecoversAfterUncleanExit(t *testing.T) {
 	dir, err := ioutil.TempDir("", "wg-router-recovery-")
 	if err != nil {
@@ -115,5 +73,62 @@ func TestRouterModeRecoversAfterUncleanExit(t *testing.T) {
 	}
 	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
 		t.Fatalf("recovery state remains: %v", err)
+	}
+}
+
+func TestRouterModeIsRememberedAndOrdersItsSteps(t *testing.T) {
+	var value string
+	router := memoryRouter(t, &value)
+	var steps []string
+	step := func(name string) func(bool) error {
+		return func(on bool) error {
+			if on {
+				name = "+" + strings.TrimLeft(name, "+-")
+			} else {
+				name = "-" + strings.TrimLeft(name, "+-")
+			}
+			steps = append(steps, name+value)
+			return nil
+		}
+	}
+	router.setNAT, router.setSharing = step("nat"), step("share")
+	if err := router.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.SetDHCPWanted(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.Suspend(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(steps, " "); got != "+nat0 +share1 -share0 -nat0" {
+		t.Fatalf("steps = %q", got)
+	}
+	again := newRouterMode(router.statePath, router.wantPath, "", "")
+	if !again.Wanted() || again.DHCPWanted() || again.Enabled() {
+		t.Fatalf("remembered wanted=%v dhcp=%v enabled=%v", again.Wanted(), again.DHCPWanted(), again.Enabled())
+	}
+	if err := router.SetEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(router.wantPath); !os.IsNotExist(err) {
+		t.Fatalf("router mode still remembered: %v", err)
+	}
+}
+
+func TestRouterModeUndoesAFailedStart(t *testing.T) {
+	var value string
+	router := memoryRouter(t, &value)
+	router.setSharing = func(on bool) error {
+		if on {
+			return errors.New("no helper")
+		}
+		return nil
+	}
+	if err := router.SetEnabled(true); err == nil {
+		t.Fatal("start succeeded")
+	}
+	if value != "0" || router.Enabled() || router.Wanted() {
+		t.Fatalf("left forwarding=%s enabled=%v wanted=%v", value, router.Enabled(), router.Wanted())
 	}
 }

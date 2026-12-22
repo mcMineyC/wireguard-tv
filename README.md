@@ -4,8 +4,7 @@ WireGuard client and phone-pairing portal for jailbroken Apple TV 3
 (Apple TV Software 7.x, armv7). The appliance starts the local portal, accepts
 a config from a phone, verifies a WireGuard handshake, and displays peer byte
 counters from wireguard-go. Saved tunnels can be stopped or restarted from
-the app. Router mode forwards only explicitly allowed WireGuard subnets from
-other LAN devices while preserving the Apple TV's Wi-Fi default route.
+the app. Router mode shares the tunnel with devices on the Ethernet port.
 
 ## Requirements
 
@@ -36,8 +35,9 @@ GO_ROOT=/path/to/go-1.14.15 ./build-portal-armv7.sh
 make -C atv-app
 ```
 
-`build-armv7.sh` applies the small tracked patch that gives the wireguard-go
-UAPI socket group access to the TV app. The upstream submodule remains pinned
+`build-armv7.sh` applies two small tracked patches to wireguard-go: one gives
+its UAPI socket group access to the TV app, the other encrypts data packets with
+OpenSSL's NEON code (`neon/chachapoly`, Apache License 2.0). The upstream submodule remains pinned
 to commit `da19db415a588e72fb8b13e5b5aa0b97db7cc30`.
 
 To install portal/app directly over SSH:
@@ -57,38 +57,27 @@ GO_ROOT=/path/to/go-1.14.15 packaging/build-deb.sh 1.0.0
 ```
 
 Install on the Apple TV with its package manager or `dpkg -i`. The package
-needs `ldid`, which signs the binaries on the device. The optional DHCP server also needs `dnsmasq`; install that
-separately if a package source has it. The `.deb` installs the app, portal,
+needs `ldid`, which signs the binaries on the device. The `.deb` installs the app, portal,
 launcher, WireGuard-Go, and web assets.
 
 ## Router mode
 
-Router mode is off by default and can only be enabled after handshake
-verification. It enables IPv4 forwarding on the Apple TV. An optional DHCP
-server switch, visible only in router mode, serves an explicitly configured
-Ethernet interface; it requires separately installed `dnsmasq` and a static
-`10.77.0.1/24` address. Wi-Fi DHCP client operation remains managed by iOS.
-This is routed Wi-Fi-to-Ethernet service, not a transparent bridge; there is no
-NAT or DNS service. Router mode does not replace the Apple TV's Wi-Fi default
-route and only installs specific non-default prefixes from WireGuard
-`AllowedIPs`; a `0.0.0.0/0` or `::/0` entry is not routed through the TV in
-router mode. DHCP does not advertise the Apple TV as a default gateway.
-Configure client static routes only for specific VPN `AllowedIPs` prefixes via
-the Apple TV. Other traffic will not be sent through it. The remote WireGuard
-peer needs a return route/`AllowedIPs` entry for the client subnet. Avoid DHCP
-conflicts and overlapping subnets. See [HANDOFF.md](HANDOFF.md) for setup
-steps and limitations.
+The Apple TV stays on Wi-Fi and routes whatever is on its Ethernet port through the tunnel:
 
-Example Linux client route:
+1. Upload a config and connect.
+2. Turn on **Router Mode**. This also starts the DHCP server; it can be switched off separately.
+3. Connect a computer, or a switch with several devices, to the Ethernet port. Clients set to DHCP need no set-up.
 
-```sh
-sudo ip route add 10.20.0.0/16 via 192.168.1.50
-```
+Clients get `10.77.0.100`-`10.77.0.199`, the Apple TV (`10.77.0.1`) as gateway, and the config's `DNS` servers
+(`1.1.1.1` if it has none). `AllowedIPs` decides what they reach; with `0.0.0.0/0` that is everything. The WireGuard
+server sees only the Apple TV's tunnel address (NAT), so it needs no route back to the clients. IPv4 only.
 
-Here `192.168.1.50` is the Apple TV's LAN address and `10.20.0.0/16` is a
-network reachable through the WireGuard peer. Use equivalent static-route
-settings on other client platforms. No-NAT routing requires a valid return
-route; without it, replies will not reach the client.
+- Clients have no connection while the tunnel is down. Their traffic never goes out over Wi-Fi directly.
+- Router mode is remembered. It starts again with the Apple TV and keeps trying until the tunnel connects.
+- Don't connect the port to a network that has its own DHCP server.
+- `10.77.0.0/24` must not be in use on the Wi-Fi or VPN side.
+
+[HANDOFF.md](HANDOFF.md) has the details.
 
 ## CI releases
 

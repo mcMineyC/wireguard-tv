@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	qrcode "github.com/skip2/go-qrcode"
 )
@@ -31,6 +32,7 @@ type portalHandler struct {
 	stateMu    sync.RWMutex
 	state      portalState
 	handler    http.Handler
+	retryDelay time.Duration
 }
 
 type portalState struct {
@@ -44,6 +46,7 @@ type portalStatus struct {
 	Peers         []peerStats `json:"peers"`
 	RouterEnabled bool        `json:"router_enabled"`
 	DHCPEnabled   bool        `json:"dhcp_enabled"`
+	DHCPActive    bool        `json:"dhcp_active"` // running, which needs a connected cable
 	DHCPInterface string      `json:"dhcp_interface"`
 	DHCPError     string      `json:"dhcp_error,omitempty"`
 }
@@ -71,6 +74,7 @@ func newPortalHandlerWithNetwork(token, outputPath, webDir string, apply func(*t
 		router:     router,
 		dhcp:       dhcp,
 		state:      portalState{Status: "unconfigured"},
+		retryDelay: 5 * time.Second,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/config", portal.uploadConfig)
@@ -179,18 +183,14 @@ func (p *portalHandler) beginApply() bool {
 func (p *portalHandler) applyUploadedConfig(cfg *tunnelConfig, raw []byte) {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
+	// Off until the new config is saved: the clients get its DNS servers.
 	if p.dhcp != nil {
 		if err := p.dhcp.SetEnabled(false); err != nil {
 			p.failUploadedConfig(fmt.Errorf("disable DHCP server before applying config: %w", err))
 			return
 		}
 	}
-	if p.router != nil {
-		if err := p.router.SetEnabled(false); err != nil {
-			p.failUploadedConfig(fmt.Errorf("disable router mode before applying config: %w", err))
-			return
-		}
-	}
+	p.resumeRouter()
 	if err := p.apply(cfg); err != nil {
 		p.failUploadedConfig(err)
 		return
@@ -209,6 +209,7 @@ func (p *portalHandler) applyUploadedConfig(cfg *tunnelConfig, raw []byte) {
 		log.Printf("save applied config failed: %v", err)
 		return
 	}
+	p.resumeDHCP()
 	p.setState(portalState{Configured: true, Status: "connected"})
 	log.Printf("config applied and WireGuard handshake verified (%d bytes)", len(raw))
 }
@@ -265,10 +266,11 @@ func (p *portalHandler) writeStatus(w http.ResponseWriter, r *http.Request) {
 	p.stateMu.RUnlock()
 	result := portalStatus{portalState: state}
 	if p.router != nil {
-		result.RouterEnabled = p.router.Enabled()
+		result.RouterEnabled = p.router.Wanted()
 	}
 	if p.dhcp != nil {
 		result.DHCPEnabled = p.dhcp.Enabled()
+		result.DHCPActive = p.dhcp.Active()
 		result.DHCPInterface = p.dhcp.Interface()
 		result.DHCPError = p.dhcp.Error()
 	}
@@ -389,6 +391,11 @@ func (p *portalHandler) stopTunnel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "tunnel control unavailable", http.StatusNotImplemented)
 		return
 	}
+	if p.cancelRetry() {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 	p.stateMu.Lock()
@@ -409,17 +416,9 @@ func (p *portalHandler) stopTunnel(w http.ResponseWriter, r *http.Request) {
 		p.busy = false
 		p.stateMu.Unlock()
 	}()
-	if p.dhcp != nil {
-		if err := p.dhcp.SetEnabled(false); err != nil {
-			http.Error(w, "could not disable DHCP server: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-	}
-	if p.router != nil {
-		if err := p.router.SetEnabled(false); err != nil {
-			http.Error(w, "could not disable router mode: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
+	if err := p.suspendSharing(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
 	if err := p.clear(); err != nil {
 		http.Error(w, "could not stop WireGuard tunnel: "+err.Error(), http.StatusInternalServerError)
@@ -463,20 +462,13 @@ func (p *portalHandler) restartTunnel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no saved configuration to restart", http.StatusConflict)
 		return
 	}
-	restoreRouter := p.router != nil && p.router.Enabled()
-	if p.router != nil {
-		if err := p.router.SetEnabled(false); err != nil {
-			http.Error(w, "could not disable router mode before restart: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-	}
 	if err := p.clear(); err != nil {
 		p.setState(portalState{Configured: true, Status: "failed", Error: err.Error()})
 		http.Error(w, "could not reset WireGuard routes: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	p.setState(portalState{Configured: true, Status: "connecting"})
-	go p.resumeCachedConfigWithOptions(cfg, size, restoreRouter, false)
+	go p.resumeCachedConfig(cfg, size)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusAccepted)
@@ -511,12 +503,13 @@ func (p *portalHandler) setRouterMode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "configuration is still connecting", http.StatusConflict)
 		return
 	}
-	if *request.Enabled && p.state.Status != "connected" {
+	if *request.Enabled && p.state.Status != "connected" && p.state.Status != "stopped" {
 		p.stateMu.Unlock()
-		http.Error(w, "router mode requires a verified WireGuard connection", http.StatusConflict)
+		http.Error(w, "router mode requires a saved WireGuard configuration", http.StatusConflict)
 		return
 	}
 	p.busy = true
+	connected := p.state.Status == "connected"
 	p.stateMu.Unlock()
 	defer func() {
 		p.stateMu.Lock()
@@ -533,11 +526,14 @@ func (p *portalHandler) setRouterMode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not change router mode: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if connected {
+		p.resumeDHCP()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(struct {
 		Enabled bool `json:"router_enabled"`
-	}{Enabled: p.router.Enabled()})
+	}{Enabled: p.router.Wanted()})
 }
 
 func (p *portalHandler) setDHCPMode(w http.ResponseWriter, r *http.Request) {
@@ -582,6 +578,11 @@ func (p *portalHandler) setDHCPMode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not change DHCP server: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if p.router != nil && p.router.Wanted() {
+		if err := p.router.SetDHCPWanted(*request.Enabled); err != nil {
+			log.Printf("%v", err)
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(struct {
@@ -596,47 +597,143 @@ func (p *portalHandler) discardCachedConfig() error {
 	return nil
 }
 
-func (p *portalHandler) resumeCachedConfig(cfg *tunnelConfig, size int) {
-	p.resumeCachedConfigWithOptions(cfg, size, false, true)
-}
-
-func (p *portalHandler) resumeCachedConfigWithOptions(cfg *tunnelConfig, size int, restoreRouter, disableDHCP bool) {
-	p.opMu.Lock()
-	defer p.opMu.Unlock()
-	p.setState(portalState{Configured: true, Status: "connecting"})
-	if disableDHCP && p.dhcp != nil {
-		if err := p.dhcp.SetEnabled(false); err != nil {
-			p.setState(portalState{Status: "failed", Error: "disable DHCP server before resuming config: " + err.Error()})
-			return
-		}
-	}
-	if err := p.apply(cfg); err != nil {
-		failure := err.Error()
-		if p.router != nil {
-			if routerErr := p.router.SetEnabled(false); routerErr != nil {
-				failure += "; disable router mode: " + routerErr.Error()
-			}
-		}
-		if p.clear != nil {
-			if clearErr := p.clear(); clearErr != nil {
-				failure += "; clear tunnel: " + clearErr.Error()
-			}
-		}
-		if removeErr := p.discardCachedConfig(); removeErr != nil {
-			failure += "; delete cached config: " + removeErr.Error()
-		}
-		p.setState(portalState{Status: "failed", Error: failure})
-		log.Printf("resume cached config (%d bytes) failed: %v", size, err)
+// resumeRouter puts a remembered router mode into effect. Without it the tunnel still works for the Apple TV.
+func (p *portalHandler) resumeRouter() {
+	if p.router == nil {
 		return
 	}
-	if restoreRouter && p.router != nil {
-		if err := p.router.SetEnabled(true); err != nil {
-			p.failUploadedConfig(fmt.Errorf("restore router mode after WireGuard restart: %w", err))
-			return
+	if err := p.router.Resume(); err != nil {
+		log.Printf("resume router mode: %v", err)
+	}
+}
+
+func (p *portalHandler) resumeDHCP() {
+	if p.dhcp == nil || p.router == nil || !p.router.Enabled() || !p.router.DHCPWanted() {
+		return
+	}
+	if err := p.dhcp.SetEnabled(true); err != nil {
+		log.Printf("start DHCP server: %v", err)
+	}
+}
+
+// suspendSharing turns DHCP and router mode off. The next start of the tunnel brings them back.
+func (p *portalHandler) suspendSharing() error {
+	if p.dhcp != nil {
+		if err := p.dhcp.SetEnabled(false); err != nil {
+			return fmt.Errorf("could not disable DHCP server: %w", err)
 		}
 	}
-	p.setState(portalState{Configured: true, Status: "connected"})
+	if p.router != nil {
+		if err := p.router.Suspend(); err != nil {
+			return fmt.Errorf("could not disable router mode: %w", err)
+		}
+	}
+	return nil
+}
+
+// cancelRetry stops the endless attempts of router mode. The running attempt notices and cleans up.
+func (p *portalHandler) cancelRetry() bool {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	if p.busy || p.state.Status != "connecting" || !p.state.Configured || p.router == nil || !p.router.Wanted() {
+		return false
+	}
+	p.state = portalState{Configured: true, Status: "stopped"}
+	return true
+}
+
+// changeConnecting replaces the state, unless the user stopped the tunnel in the meantime.
+func (p *portalHandler) changeConnecting(next portalState) bool {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	if p.state.Status != "connecting" {
+		return false
+	}
+	p.state = next
+	return true
+}
+
+// resumeCachedConfig connects with the saved config; the caller has set the state to "connecting". The config
+// stays saved when that fails, because the network may only be down. Router mode keeps trying: nobody may be
+// near the Apple TV when Wi-Fi or the server comes back.
+func (p *portalHandler) resumeCachedConfig(cfg *tunnelConfig, size int) {
+	for p.tryCachedConfig(cfg, size) {
+		time.Sleep(p.retryDelay)
+	}
+}
+
+func (p *portalHandler) tryCachedConfig(cfg *tunnelConfig, size int) (again bool) {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	undo := func() {
+		if p.clear != nil {
+			if err := p.clear(); err != nil {
+				log.Printf("clear tunnel: %v", err)
+			}
+		}
+		if err := p.suspendSharing(); err != nil {
+			log.Printf("%v", err)
+		}
+	}
+	if !p.changeConnecting(portalState{Configured: true, Status: "connecting", Error: p.lastError()}) {
+		undo()
+		return false
+	}
+	p.resumeRouter()
+	if err := p.apply(cfg); err != nil {
+		log.Printf("resume cached config (%d bytes) failed: %v", size, err)
+		if p.router != nil && p.router.Wanted() {
+			if p.changeConnecting(portalState{Configured: true, Status: "connecting", Error: err.Error()}) {
+				return true
+			}
+			undo()
+			return false
+		}
+		undo()
+		p.changeConnecting(portalState{Configured: true, Status: "stopped", Error: err.Error()})
+		return false
+	}
+	p.resumeDHCP()
+	if !p.changeConnecting(portalState{Configured: true, Status: "connected"}) {
+		undo()
+		return false
+	}
 	log.Printf("resumed cached config (%d bytes); WireGuard handshake verified", size)
+	return false
+}
+
+func (p *portalHandler) lastError() string {
+	p.stateMu.RLock()
+	defer p.stateMu.RUnlock()
+	return p.state.Error
+}
+
+// reconnectIfBroken connects again when router mode is on and the tunnel lost its routes.
+func (p *portalHandler) reconnectIfBroken(intact func() bool) {
+	if p.router == nil || !p.router.Enabled() || p.apply == nil || p.clear == nil {
+		return
+	}
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	p.stateMu.RLock()
+	connected := p.state.Status == "connected" && !p.busy
+	p.stateMu.RUnlock()
+	if !connected || intact() {
+		return
+	}
+	cfg, size, err := loadCachedConfig(p.outputPath)
+	if err != nil || cfg == nil {
+		return
+	}
+	log.Printf("the default route left the tunnel; connecting again")
+	// The first call reports the routes that are already gone; the second one clears the rest.
+	if err := p.clear(); err != nil {
+		if err := p.clear(); err != nil {
+			log.Printf("clear tunnel: %v", err)
+		}
+	}
+	p.setState(portalState{Configured: true, Status: "connecting"})
+	go p.resumeCachedConfig(cfg, size)
 }
 
 func (p *portalHandler) validToken(header string) bool {

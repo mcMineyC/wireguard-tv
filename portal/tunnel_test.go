@@ -26,31 +26,6 @@ func TestIPv4Netmask(t *testing.T) {
 	}
 }
 
-func TestHasIPAddress(t *testing.T) {
-	tests := []struct {
-		name string
-		ip   net.IP
-		want bool
-	}{
-		{name: "IPv4", ip: net.ParseIP("10.0.0.1"), want: true},
-		{name: "IPv6", ip: net.ParseIP("2001:db8::1"), want: true},
-		{name: "unspecified IPv4", ip: net.IPv4zero},
-		{name: "unspecified IPv6", ip: net.IPv6zero},
-		{name: "invalid"},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			addresses := []net.Addr(nil)
-			if test.ip != nil {
-				addresses = []net.Addr{&net.IPNet{IP: test.ip}}
-			}
-			if got := hasIPAddress(addresses); got != test.want {
-				t.Fatalf("hasIPAddress() = %v, want %v", got, test.want)
-			}
-		})
-	}
-}
-
 func TestBuildRoutePlanFollowsAllowedIPs(t *testing.T) {
 	key := "ERERERERERERERERERERERERERERERERERERERERERE="
 	cfg, err := parseConfig([]byte("[Interface]\nPrivateKey=" + key +
@@ -110,18 +85,6 @@ func TestRouterModePreservesConnectedLANRoutes(t *testing.T) {
 					test.prefix, got, test.want)
 			}
 		})
-	}
-}
-
-func TestRouterModeDoesNotRouteDefaultTrafficThroughTunnel(t *testing.T) {
-	plan := routePlan{defaultIPv4: true, defaultIPv6: true}
-	ipv4, ipv6 := plan.defaultsThroughTunnel(false)
-	if !ipv4 || !ipv6 {
-		t.Fatalf("normal tunnel defaults = IPv4 %v, IPv6 %v; want both routed", ipv4, ipv6)
-	}
-	ipv4, ipv6 = plan.defaultsThroughTunnel(true)
-	if ipv4 || ipv6 {
-		t.Fatalf("router-mode tunnel defaults = IPv4 %v, IPv6 %v; want neither routed", ipv4, ipv6)
 	}
 }
 
@@ -241,5 +204,18 @@ func TestHandshakeMustOccurWithinVerificationWindow(t *testing.T) {
 	}
 	if hasVerifiedHandshake([]peerStats{{}}, started, deadline) {
 		t.Fatal("peer without a handshake was verified")
+	}
+}
+
+func TestDefaultRouteWithoutGatewayIsNoUplink(t *testing.T) {
+	for output, want := range map[string]bool{
+		"destination: default\n mask: default\n gateway: 192.168.1.1\n interface: en1\n": true,
+		"destination: default\n mask: default\n interface: en0\n":                        false,
+		"destination: default\n mask: default\n gateway: link#2\n interface: en0\n":      false,
+		"destination: 192.168.1.0\n mask: 255.255.255.0\n interface: en1\n":              true,
+	} {
+		if got := parseRouteInfo(output).isUplink(); got != want {
+			t.Errorf("isUplink(%q) = %v", output, got)
+		}
 	}
 }

@@ -20,19 +20,16 @@ import (
 )
 
 const handshakeTimeout = 30 * time.Second
-const gatewayInterfaceAddressTimeout = 10 * time.Second
-const vpnGatewayScriptPath = "/usr/local/bin/vpn-gateway.sh"
 
 type tunnelRuntime struct {
-	iface                string
-	socket               string
-	cmd                  *exec.Cmd
-	done                 chan error
-	mu                   sync.Mutex
-	applyMu              sync.Mutex
-	routes               *routeState
-	config               *tunnelConfig
-	preserveDefaultRoute bool
+	iface   string
+	socket  string
+	cmd     *exec.Cmd
+	done    chan error
+	mu      sync.Mutex
+	applyMu sync.Mutex
+	routes  *routeState
+	config  *tunnelConfig
 }
 
 type peerStats struct {
@@ -49,10 +46,6 @@ type routePlan struct {
 	endpoints6  []net.IP
 	defaultIPv4 bool
 	defaultIPv6 bool
-}
-
-func (plan routePlan) defaultsThroughTunnel(routerMode bool) (bool, bool) {
-	return plan.defaultIPv4 && !routerMode, plan.defaultIPv6 && !routerMode
 }
 
 type routeInfo struct {
@@ -184,14 +177,6 @@ func (runtime *tunnelRuntime) Apply(cfg *tunnelConfig) error {
 		}
 		return err
 	}
-	if err := runVPNGatewayScriptWhenAddressed(runtime.iface, len(cfg.addresses) > 0); err != nil {
-		cleanupErr := runtime.clearAppliedConfigLocked()
-		runtime.mu.Unlock()
-		if cleanupErr != nil {
-			return fmt.Errorf("%v; rollback failed: %w", err, cleanupErr)
-		}
-		return err
-	}
 	if err := runtime.configureRoutes(plan); err != nil {
 		cleanupErr := runtime.clearAppliedConfigLocked()
 		runtime.mu.Unlock()
@@ -255,33 +240,16 @@ func (runtime *tunnelRuntime) Clear() error {
 	return runtime.clearAppliedConfig()
 }
 
-func (runtime *tunnelRuntime) SetRouterMode(enabled bool) error {
-	runtime.applyMu.Lock()
-	defer runtime.applyMu.Unlock()
+// DefaultRouteIntact is false when the system took the default route back from the tunnel, as it does when Wi-Fi
+// rejoins. Always true for a config that doesn't route everything.
+func (runtime *tunnelRuntime) DefaultRouteIntact() bool {
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
-
-	if runtime.preserveDefaultRoute == enabled {
-		return nil
+	if runtime.routes == nil || !runtime.routes.defaultChanged {
+		return true
 	}
-	if runtime.config == nil {
-		runtime.preserveDefaultRoute = enabled
-		return nil
-	}
-	plan, err := buildRoutePlan(runtime.config)
-	if err != nil {
-		return err
-	}
-	previous := runtime.preserveDefaultRoute
-	runtime.preserveDefaultRoute = enabled
-	if err := runtime.configureRoutes(plan); err != nil {
-		runtime.preserveDefaultRoute = previous
-		if restoreErr := runtime.configureRoutes(plan); restoreErr != nil {
-			return fmt.Errorf("%v; restore previous routing mode: %w", err, restoreErr)
-		}
-		return err
-	}
-	return nil
+	current, err := getRoute("default")
+	return err == nil && current.iface == runtime.iface
 }
 
 func (runtime *tunnelRuntime) clearAppliedConfig() error {
@@ -312,7 +280,6 @@ func (runtime *tunnelRuntime) clearAppliedConfigLocked() error {
 	if len(failures) > 0 {
 		return fmt.Errorf("%s", strings.Join(failures, "; "))
 	}
-	runtime.preserveDefaultRoute = false
 	return nil
 }
 
@@ -518,7 +485,7 @@ func (runtime *tunnelRuntime) configureRoutes(plan routePlan) error {
 	if err != nil {
 		return fail(fmt.Errorf("read physical interface networks: %w", err))
 	}
-	defaultIPv4, defaultIPv6 := plan.defaultsThroughTunnel(runtime.preserveDefaultRoute)
+	defaultIPv4, defaultIPv6 := plan.defaultIPv4, plan.defaultIPv6
 	if defaultIPv4 {
 		original, err := getRoute("default")
 		if err != nil {
@@ -526,6 +493,9 @@ func (runtime *tunnelRuntime) configureRoutes(plan routePlan) error {
 		}
 		if original.iface == runtime.iface {
 			return fail(fmt.Errorf("default route already points to WireGuard; physical gateway unavailable"))
+		}
+		if !original.isUplink() {
+			return fail(errNoUplink)
 		}
 		state.originalDefault = original
 	}
@@ -661,6 +631,9 @@ func (state *routeState) addEndpointBypass(endpoint net.IP) error {
 		}
 		physical = state.originalDefault
 	}
+	if !physical.isUplink() {
+		return errNoUplink
+	}
 	nextHop, err := routeNextHop(physical, destination)
 	if err != nil {
 		return fmt.Errorf("physical route for WireGuard endpoint unavailable: %w", err)
@@ -790,6 +763,12 @@ func (state *routeState) addIPv6AllowedNetwork(network *net.IPNet) error {
 func (state *routeState) cleanup() error {
 	var failures []string
 	if state.defaultChanged {
+		// When Wi-Fi drops or rejoins, the system replaces the route itself. The old one would break that.
+		if current, err := getRoute("default"); err == nil && current.iface != state.iface {
+			state.defaultChanged = false
+		}
+	}
+	if state.defaultChanged {
 		nextHop, err := routeNextHop(state.originalDefault, "default")
 		if err == nil {
 			args := append([]string{"-n", "change", "default"}, nextHop...)
@@ -843,6 +822,14 @@ func (state *routeState) cleanup() error {
 		return fmt.Errorf("%s", strings.Join(failures, "; "))
 	}
 	return nil
+}
+
+var errNoUplink = fmt.Errorf("no network connection: no default route with a gateway")
+
+// isUplink is false for a default route without a gateway. In router mode Ethernet has one, and it is the only
+// default route while Wi-Fi is away.
+func (info routeInfo) isUplink() bool {
+	return info.destination != "default" || net.ParseIP(info.gateway) != nil
 }
 
 func getRoute(destination string) (routeInfo, error) {
@@ -1113,64 +1100,6 @@ func configureAddresses(iface string, cfg *tunnelConfig) error {
 		}
 	}
 	return nil
-}
-
-func runVPNGatewayScriptWhenAddressed(ifaceName string, addressConfigured bool) error {
-	if ifaceName != "utun0" {
-		return nil
-	}
-	deadline := time.Now().Add(gatewayInterfaceAddressTimeout)
-	for {
-		iface, err := net.InterfaceByName(ifaceName)
-		if err == nil {
-			addrs, err := iface.Addrs()
-			if err != nil {
-				return fmt.Errorf("read %s addresses: %w", ifaceName, err)
-			}
-			if hasIPAddress(addrs) {
-				command := exec.Command("sh", vpnGatewayScriptPath)
-				command.Stdout = log.Writer()
-				command.Stderr = log.Writer()
-				if err := command.Run(); err != nil {
-					log.Printf("run %s: %v", vpnGatewayScriptPath, err)
-				}
-				return nil
-			}
-		}
-		if !addressConfigured || !time.Now().Before(deadline) {
-			if addressConfigured {
-				return fmt.Errorf("timed out waiting for %s to have an IP address", ifaceName)
-			}
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-func hasIPAddress(addrs []net.Addr) bool {
-	for _, address := range addrs {
-		switch value := address.(type) {
-		case *net.IPNet:
-			if isAssignedIPAddress(value.IP) {
-				return true
-			}
-		case *net.IPAddr:
-			if isAssignedIPAddress(value.IP) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isAssignedIPAddress(ip net.IP) bool {
-	if ip4 := ip.To4(); ip4 != nil {
-		return !ip4.Equal(net.IPv4zero)
-	}
-	if ip6 := ip.To16(); ip6 != nil {
-		return !ip6.Equal(net.IPv6zero)
-	}
-	return false
 }
 
 func removeAddresses(iface string, cfg *tunnelConfig) error {

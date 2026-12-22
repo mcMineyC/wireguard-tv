@@ -1,0 +1,9 @@
+--- a/device/noise-protocol.go
++++ b/device/noise-protocol.go
+@@ -17,0 +18 @@
++	"golang.zx2c4.com/wireguard/chachapoly"
+@@ -562,2 +563,2 @@
+-	keypair.send, _ = chacha20poly1305.New(sendKey[:])
+-	keypair.receive, _ = chacha20poly1305.New(recvKey[:])
++	keypair.send, _ = chachapoly.New(sendKey[:])
++	keypair.receive, _ = chachapoly.New(recvKey[:])

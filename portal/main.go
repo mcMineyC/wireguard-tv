@@ -40,39 +40,70 @@ func main() {
 		log.Fatal("-show-local-token requires a loopback -listen address")
 	}
 
+	// The app may start a second portal while one is running. It must not touch the first one's network set-up.
+	if !*noTunnel {
+		lock, err := os.OpenFile("/var/run/wg-config-portal.lock", os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			log.Fatal("open lock file: ", err)
+		}
+		defer lock.Close()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			log.Fatal("another portal is running")
+		}
+	}
+
+	router := newRouterMode(
+		"/var/run/wg-config-portal.router-state",
+		"/var/mobile/Library/Preferences/WireGuardTV-router",
+		"/usr/local/bin/vpn-gateway.sh",
+		"/usr/local/bin/wg-share-helper",
+	)
+	if err := router.Recover(); err != nil {
+		log.Printf("recover router mode: %v", err)
+	}
+	// Before looking for the address: with a cable connected, only router mode brings Wi-Fi up.
+	if err := router.Resume(); err != nil {
+		log.Printf("resume router mode: %v", err)
+	}
+	defer func() {
+		if err := router.Suspend(); err != nil {
+			log.Printf("suspend router mode during shutdown: %v", err)
+		}
+	}()
+
 	host := *advertise
-	if host == "" {
+	for attempt := 0; host == ""; attempt++ {
 		var err error
 		host, err = firstLANIPv4()
-		if err != nil {
-			log.Fatal("find TV LAN address: ", err, " (pass -advertise)")
+		if err == nil {
+			break
+		}
+		if !router.Wanted() || attempt == 60 {
+			log.Print("find TV LAN address: ", err, " (pass -advertise)")
+			return
+		}
+		select {
+		case <-signals:
+			return
+		case <-time.After(time.Second):
 		}
 	}
 	port := listenPort(*listen)
 	pairingURL := fmt.Sprintf("http://%s/#token=%s", net.JoinHostPort(host, port), token)
 
-	router := newRouterMode("/var/run/wg-config-portal.router-state")
-	if err := router.Recover(); err != nil {
-		log.Printf("recover router mode: %v", err)
-		return
-	}
 	var tunnel *tunnelRuntime
 	defer func() {
 		if tunnel != nil {
 			tunnel.Stop()
 		}
 	}()
-	defer func() {
-		if err := router.SetEnabled(false); err != nil {
-			log.Printf("disable router mode during shutdown: %v", err)
+	dhcp := newDHCPMode("/usr/libexec/bootpd", "/Library/Preferences/SystemConfiguration/bootpd.plist", func() []string {
+		cfg, _, err := loadCachedConfig(*output)
+		if err != nil || cfg == nil {
+			return nil
 		}
-	}()
-	dhcp := newDHCPMode(
-		"/var/mobile/Library/Preferences/WireGuardTV/dhcp-interface",
-		"/usr/sbin/dnsmasq",
-		"/var/run/wg-config-portal.dnsmasq.conf",
-		"/var/run/wg-config-portal.dnsmasq.leases",
-	)
+		return cfg.dns
+	})
 	defer func() {
 		if err := dhcp.SetEnabled(false); err != nil {
 			log.Printf("stop DHCP server during shutdown: %v", err)
@@ -84,17 +115,14 @@ func main() {
 		var err error
 		tunnel, err = startTunnel(*wireguardGo, *iface)
 		if err != nil {
-			log.Fatal("start WireGuard: ", err)
+			log.Print("start WireGuard: ", err)
+			return
 		}
 		cached, cachedSize, err = loadCachedConfig(*output)
 		if err != nil {
 			log.Printf("resume cached config failed: %v", err)
 		}
 	}
-	if tunnel != nil {
-		router.setRoutes = tunnel.SetRouterMode
-	}
-
 	var apply func(*tunnelConfig) error
 	var stats func() ([]peerStats, error)
 	var clear func() error
@@ -149,6 +177,13 @@ func main() {
 	go func() { serverErrors <- pairingServer.ListenAndServe() }()
 	if cached != nil && tunnel != nil {
 		go handler.resumeCachedConfig(cached, cachedSize)
+	}
+	if tunnel != nil {
+		go func() {
+			for range time.Tick(10 * time.Second) {
+				handler.reconnectIfBroken(tunnel.DefaultRouteIntact)
+			}
+		}()
 	}
 	select {
 	case err := <-serverErrors:
@@ -205,7 +240,7 @@ func firstLANIPv4() (string, error) {
 				ip = value.IP
 			}
 			ip = ip.To4()
-			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.Equal(dhcpServerIP) {
 				continue
 			}
 			if isPrivateIPv4(ip) {

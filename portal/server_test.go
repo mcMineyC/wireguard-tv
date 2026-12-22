@@ -173,7 +173,7 @@ func TestUploadHandshakeFailureIsReportedByLocalStatus(t *testing.T) {
 	}
 }
 
-func TestResumeCachedConfigFailureRemovesCache(t *testing.T) {
+func TestResumeCachedConfigFailureKeepsConfig(t *testing.T) {
 	dir, err := ioutil.TempDir("", "wg-portal-resume-failure-")
 	if err != nil {
 		t.Fatal(err)
@@ -190,18 +190,19 @@ func TestResumeCachedConfigFailureRemovesCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	portal.setState(portalState{Configured: true, Status: "connecting"})
 	portal.resumeCachedConfig(&tunnelConfig{}, 12)
 	if !cleared {
 		t.Fatal("failed cached tunnel was not cleared")
 	}
-	if _, err := os.Stat(output); !os.IsNotExist(err) {
-		t.Fatalf("failed cached config still exists: %v", err)
+	if _, err := os.Stat(output); err != nil {
+		t.Fatalf("saved config is gone: %v", err)
 	}
 	portal.stateMu.RLock()
 	state := portal.state
 	portal.stateMu.RUnlock()
-	if state.Status != "failed" || state.Configured {
-		t.Fatalf("state = %+v, want failed and unconfigured", state)
+	if state.Status != "stopped" || !state.Configured || state.Error != "handshake timeout" {
+		t.Fatalf("state = %+v, want stopped with the saved config and the error", state)
 	}
 }
 
@@ -322,7 +323,7 @@ func TestPortalStateRequiresPairingToken(t *testing.T) {
 	}
 }
 
-func TestRouterModeRequiresVerifiedConnectionAndUsesLocalAPI(t *testing.T) {
+func TestRouterModeRequiresConfigurationAndUsesLocalAPI(t *testing.T) {
 	dir, err := ioutil.TempDir("", "wg-router-api-")
 	if err != nil {
 		t.Fatal(err)
@@ -358,7 +359,7 @@ func TestRouterModeRequiresVerifiedConnectionAndUsesLocalAPI(t *testing.T) {
 	localResponse := httptest.NewRecorder()
 	handler.ServeHTTP(localResponse, localRequest)
 	if localResponse.Code != http.StatusConflict || value != "0" {
-		t.Fatalf("unverified router request = %d, forwarding = %s", localResponse.Code, value)
+		t.Fatalf("router request without a config = %d, forwarding = %s", localResponse.Code, value)
 	}
 	portal.setState(portalState{Configured: true, Status: "connected"})
 	localRequest = httptest.NewRequest(http.MethodPost, "/router", bytes.NewBufferString(`{"enabled":true}`))
@@ -378,6 +379,7 @@ type testDHCPController struct {
 }
 
 func (dhcp *testDHCPController) Enabled() bool     { return dhcp.enabled }
+func (dhcp *testDHCPController) Active() bool      { return dhcp.enabled }
 func (dhcp *testDHCPController) Interface() string { return dhcp.iface }
 func (dhcp *testDHCPController) Error() string     { return dhcp.lastError }
 func (dhcp *testDHCPController) SetEnabled(enabled bool) error {
@@ -548,6 +550,9 @@ func TestStopTunnelPreservesSavedConfig(t *testing.T) {
 	if value != "0" || router.Enabled() {
 		t.Fatalf("router mode remained active: forwarding = %s, enabled = %v", value, router.Enabled())
 	}
+	if !router.Wanted() {
+		t.Fatal("stopping the tunnel forgot router mode")
+	}
 	if got, err := ioutil.ReadFile(output); err != nil || !bytes.Equal(got, config) {
 		t.Fatalf("saved config changed: err=%v contents=%q", err, got)
 	}
@@ -689,4 +694,117 @@ func TestStartTunnelRequiresSavedConfiguration(t *testing.T) {
 	if response.Code != http.StatusConflict {
 		t.Fatalf("start without cached config status = %d, want conflict", response.Code)
 	}
+}
+
+func memoryRouter(t *testing.T, forwarding *string) *routerMode {
+	t.Helper()
+	dir, err := ioutil.TempDir("", "wg-memory-router-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	*forwarding = "0"
+	return &routerMode{
+		statePath:     filepath.Join(dir, "state"),
+		wantPath:      filepath.Join(dir, "want"),
+		getForwarding: func() (string, error) { return *forwarding, nil },
+		setForwarding: func(next string) error { *forwarding = next; return nil },
+	}
+}
+
+func TestRouterModeKeepsTryingAndStartsDHCP(t *testing.T) {
+	var forwarding string
+	router := memoryRouter(t, &forwarding)
+	router.wanted = true
+	dhcp := &testDHCPController{}
+	attempts := 0
+	portal, err := newPortalHandlerWithNetwork("test-token", "", "web", func(*tunnelConfig) error {
+		if forwarding != "1" {
+			t.Error("router mode must be up before the tunnel connects")
+		}
+		if dhcp.enabled {
+			t.Error("DHCP started before the tunnel connected")
+		}
+		if attempts++; attempts < 3 {
+			return errors.New("no route")
+		}
+		return nil
+	}, nil, func() error { return nil }, router, dhcp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.retryDelay = time.Millisecond
+	portal.setState(portalState{Configured: true, Status: "connecting"})
+	portal.resumeCachedConfig(&tunnelConfig{}, 1)
+	if attempts != 3 || portal.state.Status != "connected" || portal.state.Error != "" || !dhcp.enabled {
+		t.Fatalf("attempts=%d state=%+v dhcp=%v", attempts, portal.state, dhcp.enabled)
+	}
+}
+
+func TestStopEndsRouterModeRetries(t *testing.T) {
+	var forwarding string
+	router := memoryRouter(t, &forwarding)
+	router.wanted = true
+	portal, err := newPortalHandlerWithNetwork("test-token", "", "web",
+		func(*tunnelConfig) error { return errors.New("no route") }, nil, func() error { return nil }, router, &testDHCPController{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.retryDelay = time.Millisecond
+	handler, err := newPairingHandler("http://192.0.2.1:8765/#token=test-token", portal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.setState(portalState{Configured: true, Status: "connecting"})
+	ended := make(chan struct{})
+	go func() { portal.resumeCachedConfig(&tunnelConfig{}, 1); close(ended) }()
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/tunnel/stop", nil))
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("stop = %d %s", response.Code, response.Body.String())
+	}
+	select {
+	case <-ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("still trying after stop")
+	}
+	if router.Enabled() || !router.Wanted() || portal.state.Status != "stopped" {
+		t.Fatalf("enabled=%v wanted=%v state=%+v", router.Enabled(), router.Wanted(), portal.state)
+	}
+}
+
+func TestLostDefaultRouteReconnects(t *testing.T) {
+	var forwarding string
+	router := memoryRouter(t, &forwarding)
+	if err := router.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := ioutil.TempDir("", "wg-reconnect-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	output := filepath.Join(dir, "wireguard.conf")
+	key := "ERERERERERERERERERERERERERERERERERERERERERE="
+	if err := saveConfig(output, []byte("[Interface]\nPrivateKey="+key+"\n[Peer]\nPublicKey="+key+"\nAllowedIPs=0.0.0.0/0\n")); err != nil {
+		t.Fatal(err)
+	}
+	applied := make(chan bool, 1)
+	portal, err := newPortalHandlerWithNetwork("test-token", output, "web",
+		func(*tunnelConfig) error { applied <- true; return nil }, nil, func() error { return nil }, router, &testDHCPController{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.setState(portalState{Configured: true, Status: "connected"})
+	portal.reconnectIfBroken(func() bool { return true })
+	if len(applied) != 0 {
+		t.Fatal("reconnected although the route is intact")
+	}
+	portal.reconnectIfBroken(func() bool { return false })
+	select {
+	case <-applied:
+	case <-time.After(time.Second):
+		t.Fatal("did not reconnect")
+	}
+	waitForPortalStatus(t, portal, "connected")
 }

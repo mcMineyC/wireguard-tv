@@ -15,6 +15,8 @@ chown -R root:wheel "$APP" /usr/local/share/wg-config-portal
 chown root:wheel \
     /usr/local/bin/wireguard-go \
     /usr/local/bin/wg-config-portal \
+    /usr/local/bin/wg-share-helper \
+    /usr/local/bin/vpn-gateway.sh \
     /usr/local/bin/wg-config-portal-launcher
 chmod 755 \
     /usr/local/bin/wireguard-go \
@@ -24,6 +26,8 @@ chmod 4755 /usr/local/bin/wg-config-portal-launcher
 /usr/bin/ldid -S /usr/local/bin/wireguard-go
 /usr/bin/ldid -S /usr/local/bin/wg-config-portal
 /usr/bin/ldid -S /usr/local/bin/wg-config-portal-launcher
+# without this entitlement wifid ignores the helper
+/usr/bin/ldid -S/usr/local/share/wg-config-portal-helper.entitlements /usr/local/bin/wg-share-helper
 /usr/bin/ldid -S "$APP/WireGuardPairing"
 
 # main-menu icon cache; restart the UI so it loads the app
@@ -34,6 +38,8 @@ cp "$APP/AppIcon.png" "$M/$KEY@720.png"
 cp "$APP/AppIcon.png" "$M/$KEY@1080.png"
 chown -R mobile:mobile "$M"
 rm -f /var/mobile/Library/Caches/WireGuardPairing.boot
+# end a portal of the previous version; the app starts the new one
+killall wg-config-portal 2>/dev/null && sleep 3 || true
 killall AppleTV 2>/dev/null || true
 
 exit 0

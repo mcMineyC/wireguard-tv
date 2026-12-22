@@ -10,12 +10,17 @@ import (
 	"strings"
 )
 
+// wireguard-go is built with 1700-byte packet buffers (see build-armv7.sh), 32 bytes of which are its header and tag.
+// It drops larger packets.
+const maxTunnelMTU = 1668
+
 type tunnelConfig struct {
 	privateKey string
 	listenPort uint16
 	fwMark     uint32
 	addresses  []interfaceAddress
 	mtu        int
+	dns        []string // IPv4 servers, offered to Ethernet clients; the Apple TV itself does not use them
 	peers      []peerConfig
 }
 
@@ -149,8 +154,18 @@ func parseInterfaceSetting(cfg *tunnelConfig, key, value string) error {
 		if err != nil || mtu < 576 || mtu > 65535 {
 			return fmt.Errorf("invalid MTU")
 		}
+		if mtu > maxTunnelMTU {
+			mtu = maxTunnelMTU
+		}
 		cfg.mtu = mtu
-	case "dns", "table", "saveconfig":
+	case "dns":
+		// Other entries are search domains or IPv6 servers.
+		for _, server := range strings.Split(value, ",") {
+			if ip := net.ParseIP(strings.TrimSpace(server)).To4(); ip != nil {
+				cfg.dns = append(cfg.dns, ip.String())
+			}
+		}
+	case "table", "saveconfig":
 	case "preup", "postup", "predown", "postdown":
 		return fmt.Errorf("command hooks are not supported")
 	default:
